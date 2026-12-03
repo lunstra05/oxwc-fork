@@ -239,6 +239,7 @@ static void xwindow_remove_owl_window(owl_xwayland *xwayland, owl_xwindow *xwind
 
 	owl_display *display = xwayland->display;
 	xwindow->window = NULL;
+	owl_window_end_resize_wait(window);
 
 	if (window->mapped) {
 		window->mapped = false;

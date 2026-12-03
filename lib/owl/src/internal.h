@@ -535,6 +535,7 @@ void owl_scale_init(owl_display *display);
 void owl_scale_cleanup(owl_display *display);
 void owl_scale_output_removed(owl_display *display, owl_output *output);
 void owl_surface_get_size(owl_surface *surface, int *width, int *height);
+void owl_window_end_resize_wait(owl_window *window);
 void owl_surface_set_output(owl_surface *surface, owl_output *output);
 void owl_update_surface_outputs(owl_display *display);
 void owl_pointer_constraints_init(owl_display *display);

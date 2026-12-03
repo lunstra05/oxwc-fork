@@ -164,6 +164,8 @@ typedef struct owl_output {
 	struct gbm_bo *next_bo;
 	bool page_flip_pending;
 	bool frame_requested;
+	struct wl_event_source *layout_frame_timer;
+	bool layout_frame_timed_out;
 	bool powered_off;
 	struct wl_global *wl_output_global;
 } owl_output;
@@ -198,6 +200,8 @@ typedef struct owl_window {
 	int geometry_height;
 	uint32_t pending_serial;
 	bool pending_configure;
+	struct wl_event_source *resize_frame_timer;
+	bool waiting_for_first_frame;
 	struct wl_list link;
 } owl_window;
 
@@ -262,6 +266,8 @@ void owl_display_request_frame(owl_display *display);
 void owl_window_focus(owl_window *window);
 void owl_window_move(owl_window *window, int x, int y);
 void owl_window_resize(owl_window *window, int width, int height);
+void owl_window_wait_for_resize(owl_window *window);
+bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
 void owl_window_close(owl_window *window);
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen);
 void owl_window_set_tiled(owl_window *window, bool tiled);

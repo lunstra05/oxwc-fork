@@ -289,13 +289,20 @@ static int count_tiled_on(oxwc_server *server, owl_output *output) {
 	return n;
 }
 
+static void resize_for_layout(owl_window *window, int width, int height, bool wait_for_resize) {
+	bool changed = width != window->width || height != window->height;
+	owl_window_resize(window, width, height);
+	if (wait_for_resize && changed) owl_window_wait_for_resize(window);
+}
+
 static void arrange_scroll(
         oxwc_server *server,
         owl_output *output,
         oxwc_output_state *state,
         rect area,
         int n,
-        bool adjust_scroll
+        bool adjust_scroll,
+        bool wait_for_resize
     ) {
 	int gap_inner, gap_outer;
 	gaps_for(server, n, &gap_inner, &gap_outer);
@@ -357,7 +364,7 @@ static void arrange_scroll(
 		int win_width = get_win_width(area.w, gap_inner, t->width);
 		owl_window_set_tiled(t->window, true);
 		owl_window_move(t->window, pos, area.y + gap_outer);
-		owl_window_resize(t->window, win_width, win_height);
+		resize_for_layout(t->window, win_width, win_height, wait_for_resize);
 		pos += win_width + gap_inner;
 	}
 }
@@ -370,7 +377,8 @@ static void arrange_tile(
         owl_output *output,
         oxwc_output_state *state,
         rect area,
-        int n
+        int n,
+        bool wait_for_resize
     ) {
 	int gap_inner, gap_outer;
 	gaps_for(server, n, &gap_inner, &gap_outer);
@@ -421,12 +429,14 @@ static void arrange_tile(
 
 		owl_window_set_tiled(t->window, true);
 		owl_window_move(t->window, win_x, win_y);
-		owl_window_resize(t->window, win_width, win_height);
+		resize_for_layout(t->window, win_width, win_height, wait_for_resize);
 		i++;
 	}
 }
 
-void arrange_output(oxwc_server *server, owl_output *output, bool adjust_scroll) {
+static void arrange_output_layout(
+        oxwc_server *server, owl_output *output, bool adjust_scroll, bool wait_for_resize
+    ) {
 	if (!output) return;
 	oxwc_output_state *state = get_output_state(server, output);
 	if (!state) return;
@@ -448,7 +458,7 @@ void arrange_output(oxwc_server *server, owl_output *output, bool adjust_scroll)
 		if (t->output == output && is_visible(t) && t->is_fullscreen) {
 			owl_window_set_tiled(t->window, false);
 			owl_window_move(t->window, output->x, output->y);
-			owl_window_resize(t->window, output->width, output->height);
+			resize_for_layout(t->window, output->width, output->height, wait_for_resize);
 			owl_window_raise(t->window);
 			return;
 		}
@@ -474,10 +484,14 @@ void arrange_output(oxwc_server *server, owl_output *output, bool adjust_scroll)
 	if (n == 0) return;
 
 	if (tag_state_on(server, state)->layout == OXWC_LAYOUT_TILING) {
-		arrange_tile(server, output, state, area, n);
+		arrange_tile(server, output, state, area, n, wait_for_resize);
 	} else {
-		arrange_scroll(server, output, state, area, n, adjust_scroll);
+		arrange_scroll(server, output, state, area, n, adjust_scroll, wait_for_resize);
 	}
+}
+
+void arrange_output(oxwc_server *server, owl_output *output, bool adjust_scroll) {
+	arrange_output_layout(server, output, adjust_scroll, false);
 }
 
 void arrange_all(oxwc_server *server) {
@@ -1082,6 +1096,8 @@ static void on_window_create(owl_display *display, owl_window *window, void *dat
 	}
 
 	if (is_visible(toplevel)) {
+		oxwc_output_state *state = get_output_state(server, toplevel->output);
+		if (state && !toplevel->is_floating) anim_stop(state);
 		toplevel_focus(toplevel);
 	}
 	arrange(server);
@@ -1108,8 +1124,15 @@ static void on_window_destroy(owl_display *display, owl_window *window, void *da
 	oxwc_server *server = data;
 	oxwc_toplevel *toplevel = window->user_data;
 	if (toplevel) {
+		owl_output *output = toplevel->output;
+		bool affects_layout = is_visible(toplevel) &&
+		                      (!toplevel->is_floating || toplevel->is_fullscreen);
+		oxwc_output_state *state = get_output_state(server, output);
+		if (state && affects_layout) anim_stop(state);
+
 		toplevel_destroy(toplevel);
-		arrange(server);
+		arrange_output_layout(server, output, true, affects_layout);
+		server_broadcast_outputs(server, false);
 		update_workspace_clients(server);
 	}
 }
@@ -1280,8 +1303,9 @@ static void on_render_window(owl_display *display, owl_window *window, void *dat
 
 	int x = window->x;
 	int y = window->y;
-	int w = window->width;
-	int h = window->height;
+	int w, h;
+	/* Size the border to the client content while a resize is in flight. */
+	if (!owl_window_get_rendered_size(window, &w, &h)) return;
 	int bw = server->config.border_width;
 
 	oxwc_output_state *state = get_output_state(server, toplevel->output);

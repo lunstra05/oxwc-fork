@@ -841,10 +841,74 @@ static bool window_on_output(owl_window *window, owl_output *output) {
     return !window->output || window->output == output;
 }
 
+bool owl_window_get_rendered_size(owl_window *window, int *width, int *height) {
+    owl_surface *surface = window->surface;
+    if (!surface || !surface->has_content || !surface->texture_id) return false;
+
+    if (window->geometry_width > 0 && window->geometry_height > 0) {
+        *width = window->geometry_width;
+        *height = window->geometry_height;
+    } else {
+        owl_surface_get_size(surface, width, height);
+    }
+    return *width > 0 && *height > 0;
+}
+
+static bool window_ready_to_render(owl_window *window) {
+    return window->mapped && !window->waiting_for_first_frame &&
+           window->surface && window->surface->has_content && window->surface->texture_id;
+}
+
+static bool output_waiting_for_window(owl_output *output) {
+    owl_window *window;
+    wl_list_for_each(window, &output->display->windows, link) {
+        if (!window->resize_frame_timer || window->output != output) continue;
+        if (window->x < output->x + output->width && window->x + window->width > output->x &&
+            window->y < output->y + output->height && window->y + window->height > output->y) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void clear_layout_frame_timer(owl_output *output) {
+    if (!output->layout_frame_timer) return;
+    wl_event_source_remove(output->layout_frame_timer);
+    output->layout_frame_timer = NULL;
+}
+
+static int layout_frame_timeout(void *data) {
+    owl_output *output = data;
+    clear_layout_frame_timer(output);
+    output->layout_frame_timed_out = true;
+    owl_render_frame(output->display, output);
+    return 0;
+}
+
+static bool hold_layout_frame(owl_display *display, owl_output *output) {
+    if (display->locked || !output->current_bo || !output_waiting_for_window(output)) {
+        clear_layout_frame_timer(output);
+        output->layout_frame_timed_out = false;
+        return false;
+    }
+    if (output->layout_frame_timed_out) return false;
+    if (output->layout_frame_timer) return true;
+
+    output->layout_frame_timer = wl_event_loop_add_timer(
+        display->event_loop, layout_frame_timeout, output);
+    if (!output->layout_frame_timer ||
+        wl_event_source_timer_update(output->layout_frame_timer, 150) < 0) {
+        clear_layout_frame_timer(output);
+        output->layout_frame_timed_out = true;
+        return false;
+    }
+    return true;
+}
+
 static void render_windows(owl_display *display, owl_output *output, bool fullscreen) {
     owl_window *window;
     wl_list_for_each_reverse(window, &display->windows, link) {
-        if (!window->mapped || window->popup || !window->surface || !window->surface->has_content) {
+        if (!window_ready_to_render(window) || window->popup) {
             continue;
         }
         if (!window_on_output(window, output)) continue;
@@ -876,7 +940,7 @@ static void render_popups(owl_display *display, owl_output *output) {
         int x, y;
         owl_popup_get_position(popup, &x, &y);
         owl_window *root = owl_popup_root_window(popup);
-        if (root && !window_on_output(root, output)) continue;
+        if (root && (root->waiting_for_first_frame || !window_on_output(root, output))) continue;
         if (root && should_block_out(display->current_render_target, root->block_out_from)) {
             owl_render_rect(x, y, popup->width, popup->height, 0.0f, 0.0f, 0.0f, 1.0f);
         } else {
@@ -902,6 +966,13 @@ void owl_render_frame(owl_display *display, owl_output *output) {
     }
 
     output->frame_requested = false;
+
+    /* Keep the last complete layout on screen while the affected tiles redraw. */
+    if (hold_layout_frame(display, output)) {
+        owl_update_surface_outputs(display);
+        owl_surface_send_frame_done(display, get_time_ms());
+        return;
+    }
 
     display->current_render_target = OWL_RENDER_TARGET_OUTPUT;
 
@@ -969,7 +1040,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
         bool blocked = false;
         owl_window *sc_window;
         wl_list_for_each(sc_window, &display->windows, link) {
-            if (sc_window->mapped && window_on_output(sc_window, output) &&
+            if (window_ready_to_render(sc_window) && window_on_output(sc_window, output) &&
                 should_block_out(OWL_RENDER_TARGET_SCREENSHOT, sc_window->block_out_from)) {
                 blocked = true;
                 break;
@@ -984,7 +1055,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
             glUseProgram(shader_program);
 
             wl_list_for_each_reverse(sc_window, &display->windows, link) {
-                if (sc_window->mapped && sc_window->surface && sc_window->surface->has_content &&
+                if (window_ready_to_render(sc_window) &&
                     window_on_output(sc_window, output)) {
                     if (should_block_out(display->current_render_target, sc_window->block_out_from)) {
                         owl_render_rect(sc_window->x, sc_window->y, sc_window->width, sc_window->height, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -1014,7 +1085,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
             glUseProgram(shader_program);
 
             wl_list_for_each_reverse(sc_window, &display->windows, link) {
-                if (sc_window->mapped && sc_window->surface && sc_window->surface->has_content &&
+                if (window_ready_to_render(sc_window) &&
                     window_on_output(sc_window, output)) {
                     owl_render_surface_tree(display, sc_window->surface,
                                             sc_window->x - sc_window->geometry_x,
