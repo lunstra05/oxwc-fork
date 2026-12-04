@@ -2577,7 +2577,7 @@ bool owl_popup_surface_at(
 		if (!popup->window->surface->has_content) continue;
 		owl_window *root = owl_popup_root_window(popup);
 		if (root) {
-			owl_output *assigned = owl_window_render_output(root);
+			owl_output *assigned = root->output;
 			if (root->hidden || root->waiting_for_first_frame || (assigned && assigned != output)) continue;
 		}
 
@@ -4153,7 +4153,6 @@ static void output_changed(owl_output *output, bool resized) {
 }
 
 void owl_output_drop_buffers(owl_output *output) {
-	owl_output_animate_workspace(output, 0);
 	owl_drm_cursor_reset(output);
 	owl_presentation_discard_frame(output);
 	if (output->current_bo) {

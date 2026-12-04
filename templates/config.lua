@@ -23,7 +23,6 @@ oxwc.set_floating_position("center")
 
 -- Appearance
 oxwc.animations.set_duration(160) -- Milliseconds. Zero disables animations.
-oxwc.animations.set_workspace(true) -- Set false for instant workspace switches.
 oxwc.border.set_width(2)
 oxwc.border.set_radius(8) -- Set to 0 for square corners.
 -- oxwc.shadow.set({ radius = 16, opacity = 0.24 }) -- Floating windows.

@@ -1127,30 +1127,8 @@ static bool render_layer_surfaces(owl_display *display, owl_output *output, owl_
  * a window pinned to an output is only drawn there, so a scrolled off column
  * doesn't show up on the monitor next to it
  */
-static owl_output *window_workspace_output(owl_window *window) {
-    if (!window->animation.workspace_id) return NULL;
-    owl_display *display = window->display;
-    for (int i = 0; i < display->output_count; i++) {
-        owl_output *output = display->outputs[i];
-        if (output->workspace_animation.id == window->animation.workspace_id) return output;
-    }
-    return NULL;
-}
-
-owl_output *owl_window_render_output(owl_window *window) {
-    owl_output *workspace_output = window_workspace_output(window);
-    return workspace_output ? workspace_output : window->output;
-}
-
 static bool window_on_output(owl_window *window, owl_output *output) {
-    owl_output *assigned = owl_window_render_output(window);
-    return !assigned || assigned == output;
-}
-
-static owl_box workspace_box(owl_window *window, owl_box box) {
-    owl_output *output = window_workspace_output(window);
-    if (output) box.x += output->workspace_animation.offset;
-    return box;
+    return !window->output || window->output == output;
 }
 
 bool owl_window_get_rendered_size(owl_window *window, int *width, int *height) {
@@ -1196,19 +1174,18 @@ owl_box owl_window_get_visible_box(owl_window *window) {
     owl_box box = {window->x, window->y, window->width, window->height};
     if (window->animation.active && window->animation.painted_valid)
         box = window->animation.painted;
-    return workspace_box(window, box);
+    return box;
 }
 
 void owl_window_stop_animation(owl_window *window) {
     window->animation.active = false;
     window->animation.opening = false;
-    window->animation.workspace_id = 0;
     window->animation.painted_valid = false;
 }
 
 void owl_window_animate_layout(owl_window *window) {
     if (window->display->animation_duration_ms <= 0 || !window->animation.painted_valid ||
-        window->animation.opening || window->resizing || window_workspace_output(window) ||
+        window->animation.opening || window->resizing ||
         window->block_out_from != OWL_BLOCK_OUT_NONE) return;
     window->animation.entering = false;
     window->animation.from = window->animation.painted;
@@ -1218,10 +1195,10 @@ void owl_window_animate_layout(owl_window *window) {
 }
 
 static owl_box window_paint_box(owl_window *window) {
-    owl_box box = window->animation.active && window->animation.painted_valid
+    return window->animation.active && window->animation.painted_valid
         ? window->animation.painted : window_target_box(window);
-    return workspace_box(window, box);
 }
+
 
 static owl_box scale_box(owl_box box, float scale) {
     box.x += box.width * (1 - scale) / 2;
@@ -1263,57 +1240,6 @@ static bool box_on_output(owl_box box, owl_output *output) {
 static bool box_inside_output(owl_box box, owl_output *output) {
     return box.x >= output->x && box.x + box.width <= output->x + output->width &&
            box.y >= output->y && box.y + box.height <= output->y + output->height;
-}
-
-void owl_output_animate_workspace(owl_output *output, int direction) {
-    bool was_active = output->workspace_animation.id != 0;
-    float travel = fminf(44, fmaxf(20, output->width * 0.024f));
-    float distance = travel;
-    if (was_active && output->workspace_animation.started && direction) {
-        float last = output->workspace_animation.offset;
-        // Continue from the last painted displacement. On reversal, retrace
-        // only the distance the previous workspace actually travelled.
-        distance = direction * output->workspace_animation.distance > 0 ? fabsf(last) :
-            fmaxf(0, fabsf(output->workspace_animation.distance) - fabsf(last));
-        distance = fminf(distance, travel);
-    }
-    output->workspace_animation.id = 0;
-    output->workspace_animation.offset = 0;
-    int duration = output->display->animation_duration_ms;
-    if (direction && duration > 0 && distance * output->scale >= 0.5f &&
-        output->current_bo && !output->powered_off && !output->display->locked) {
-        output->workspace_animation.id = ++output->display->workspace_animation_id;
-        output->workspace_animation.started = false;
-        output->workspace_animation.distance = direction > 0 ? distance : -distance;
-        output->workspace_animation.duration_ms = fmaxf(1, roundf(duration * sqrtf(distance / travel)));
-    }
-    if (was_active || output->workspace_animation.id) owl_output_request_frame(output);
-}
-
-void owl_window_animate_workspace(owl_window *window, owl_output *output) {
-    if (!output->workspace_animation.id || window->block_out_from != OWL_BLOCK_OUT_NONE ||
-        (!window->output && !box_inside_output(window_target_box(window), output))) return;
-    owl_window_stop_animation(window);
-    window->animation.workspace_id = output->workspace_animation.id;
-}
-
-static bool sample_workspace_animation(owl_output *output, uint32_t now) {
-    if (!output->workspace_animation.id) return false;
-    if (!output->workspace_animation.started) {
-        output->workspace_animation.start_ms = now;
-        output->workspace_animation.started = true;
-    }
-    int duration = output->workspace_animation.duration_ms;
-    uint32_t elapsed = now - output->workspace_animation.start_ms;
-    if (elapsed >= (uint32_t)duration || output->display->locked) {
-        output->workspace_animation.id = 0;
-        output->workspace_animation.offset = 0;
-        return false;
-    }
-    float time = (float)elapsed / duration;
-    output->workspace_animation.offset =
-        snap_to_pixel(output->workspace_animation.distance * (1 - smoothstep(time)));
-    return true;
 }
 
 static float window_corner_radius(owl_window *window, owl_box box) {
@@ -1461,7 +1387,9 @@ void owl_render_window_border(owl_window *window, int width, const float color[4
                          0, (float[]){0, 0, 1, 1}, bw, 0, color, 1);
         }
     } else {
-        float x = box.x, y = box.y, w = box.width, h = box.height;
+        struct rounded_rect bounds = window_clip(box, 0);
+        float x = bounds.x + render_origin_x;
+        float y = bounds.y + render_origin_y, w = bounds.width, h = bounds.height;
         render_rect(x - width, y - width, w + 2 * width, width,
                         color[0], color[1], color[2], color[3]);
         render_rect(x - width, y + h, w + 2 * width, width,
@@ -1502,7 +1430,7 @@ void owl_render_animate_close(owl_window *window) {
         window->block_out_from != OWL_BLOCK_OUT_NONE || !window->animation.painted_valid ||
         !window_ready_to_render(window)) return;
 
-    owl_box painted = workspace_box(window, window->animation.painted);
+    owl_box painted = window->animation.painted;
     owl_output *output = window->output;
     if (!output) output = owl_output_at(display, painted.x + painted.width / 2,
                                         painted.y + painted.height / 2);
@@ -1902,8 +1830,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
     glUniform2f(uniform_screen_size, (float)output->width, (float)output->height);
 
     uint32_t now = get_time_ms();
-    bool animate = sample_workspace_animation(output, now);
-    animate |= sample_window_animations(display, output, now);
+    bool animate = sample_window_animations(display, output, now);
     frame_presentation_output = output;
     if (display->locked) {
         render_close_animations(display, output, now);
@@ -2074,7 +2001,6 @@ void owl_set_animation_duration(owl_display *display, int duration_ms) {
     if (duration_ms == display->animation_duration_ms) return;
     display->animation_duration_ms = duration_ms;
     if (duration_ms == 0) {
-        for (int i = 0; i < display->output_count; i++) owl_output_animate_workspace(display->outputs[i], 0);
         owl_window *window;
         wl_list_for_each(window, &display->windows, link) owl_window_stop_animation(window);
     }

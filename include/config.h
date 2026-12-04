@@ -143,7 +143,6 @@ typedef struct {
 	bool shadow_configured;
 	float inactive_dim;
 	int animation_duration_ms;
-	bool workspace_animations;
 	float border_focused[4];
 	float border_unfocused[4];
 	float blur_strength;

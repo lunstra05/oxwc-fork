@@ -173,8 +173,7 @@ static owl_window *find_window_at(
             window->popup || window->fullscreen != fullscreen) {
             continue;
         }
-        owl_output *assigned = owl_window_render_output(window);
-        if (assigned && assigned != output) continue;
+        if (window->output && window->output != output) continue;
         owl_box box = owl_window_get_visible_box(window);
         if (x >= box.x && x < box.x + box.width &&
             y >= box.y && y < box.y + box.height) {

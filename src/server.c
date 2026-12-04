@@ -674,7 +674,6 @@ static bool set_output_tagset(oxwc_server *server, oxwc_output_state *state, uns
 	if (!state) return false;
 	tagset &= all_tags_mask(server);
 	if (!tagset || tagset == state->tagset) return false;
-	int previous_tag = tag_index_on(server, state);
 	anim_stop(state);
 	state->prev_tagset = state->tagset;
 	state->tagset = tagset;
@@ -683,18 +682,10 @@ static bool set_output_tagset(oxwc_server *server, oxwc_output_state *state, uns
 	if (fullscreen) toplevel_focus(fullscreen);
 	else focus_first_visible(server);
 	arrange_layout(server, true);
-	int direction = tag_index_on(server, state) >= previous_tag ? 1 : -1;
-	bool started = false;
-	if (server->config.workspace_animations && server->config.animation_duration_ms > 0) {
-		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-			if (t->output == state->output && (t->tags & tagset) && !(t->tags & state->prev_tagset)) {
-				if (!started) owl_output_animate_workspace(state->output, direction);
-				owl_window_animate_workspace(t->window, state->output);
-				started = true;
-			}
-		}
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+		if (t->output == state->output && is_visible(t))
+			owl_window_stop_animation(t->window);
 	}
-	if (!started) owl_output_animate_workspace(state->output, 0);
 	broadcast_layout(server);
 	return true;
 }
@@ -1680,10 +1671,6 @@ static void sync_workspaces(oxwc_server *server) {
 
 static void apply_display_config(oxwc_server *server) {
 	owl_set_animation_duration(server->display, server->config.animation_duration_ms);
-	if (!server->config.workspace_animations) {
-		for (int i = 0; i < server->output_count; i++)
-			owl_output_animate_workspace(server->output_states[i].output, 0);
-	}
 	owl_set_background_blur(server->display, server->config.blur_strength, server->config.blur_passes);
 	owl_set_corner_radius(server->display, server->config.corner_radius);
 	owl_set_shadow(server->display, server->config.shadow_radius, server->config.shadow_opacity);

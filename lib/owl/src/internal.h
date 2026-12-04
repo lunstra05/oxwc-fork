@@ -387,7 +387,6 @@ struct owl_display {
 	void *egl_config;
 	float blur_strength;
 	int animation_duration_ms;
-	uint64_t workspace_animation_id;
 	int blur_passes;
 	int corner_radius;
 	int shadow_radius;
@@ -635,7 +634,6 @@ void owl_seat_send_pointer_button(owl_display *display, uint32_t button, uint32_
 void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll);
 
 void owl_popup_get_position(owl_popup *popup, float *x, float *y);
-owl_output *owl_window_render_output(owl_window *window);
 owl_window *owl_popup_root_window(owl_popup *popup);
 bool owl_popup_surface_at(
         owl_display *display,

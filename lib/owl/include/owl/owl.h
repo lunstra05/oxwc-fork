@@ -185,13 +185,6 @@ typedef struct owl_output {
 	struct owl_blur_buffers *blur_buffers;
 	struct owl_close_animation *close_animations;
 	uint64_t background_revision;
-	struct {
-		uint64_t id;
-		uint32_t start_ms;
-		float distance, offset;
-		int duration_ms;
-		bool started;
-	} workspace_animation;
 } owl_output;
 
 typedef struct owl_window {
@@ -245,7 +238,6 @@ typedef struct owl_window {
 		float from_radius, painted_radius;
 		uint32_t start_ms;
 		int border_width, duration_ms;
-		uint64_t workspace_id;
 		bool active, opening, entering, started, painted_valid;
 	} animation;
 	struct wl_list link;
@@ -334,8 +326,6 @@ void owl_window_end_resize_wait(owl_window *window);
 bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
 owl_box owl_window_get_visible_box(owl_window *window);
 void owl_window_animate_layout(owl_window *window);
-void owl_output_animate_workspace(owl_output *output, int direction);
-void owl_window_animate_workspace(owl_window *window, owl_output *output);
 void owl_window_stop_animation(owl_window *window);
 void owl_window_close(owl_window *window);
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen);

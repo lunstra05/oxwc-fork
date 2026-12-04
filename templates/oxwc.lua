@@ -320,10 +320,6 @@ oxwc.animations = {}
 ---@param duration integer
 function oxwc.animations.set_duration(duration) end
 
----Animate windows entering a workspace using the configured duration. Defaults to true.
----@param enabled boolean
-function oxwc.animations.set_workspace(enabled) end
-
 ---@class oxwc.blur
 oxwc.blur = {}
 

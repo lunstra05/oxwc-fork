@@ -147,7 +147,6 @@ static void config_set_defaults(oxwc_config *config) {
 	config->gap_inner = 5;
 	config->gap_outer = 5;
 	config->smart_gaps = false;
-	config->workspace_animations = true;
 	config->gaps_enabled = true;
 	config->border_width = 2;
 	config->blur_strength = 1.0f;
@@ -626,7 +625,7 @@ static int l_animations_set_duration(lua_State *L) {
 
 static int l_animations_set_workspace(lua_State *L) {
 	luaL_checktype(L, 1, LUA_TBOOLEAN);
-	cfg(L)->workspace_animations = lua_toboolean(L, 1);
+	/* Keep existing configurations loadable after removing workspace slides. */
 	return 0;
 }
 
