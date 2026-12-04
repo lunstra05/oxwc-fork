@@ -133,10 +133,27 @@ int main(void) {
 
 	// The renderer must leave a commit pending while it holds the previous frame.
 	owl_window window = {
-		.display = &server, .surface = surface, .output = output, .resize_output = output,
+		.display = &server, .surface = surface, .output = output,
 		.width = 100, .height = 100, .mapped = true,
 	};
 	wl_list_insert(&server.windows, &window.link);
+	other.x = output->width;
+	other.width = other.height = 800;
+	other.scale = 1.5f;
+	server.outputs[server.output_count++] = &other;
+	owl_window_set_output(&window, NULL);
+	owl_window_move(&window, other.x + 10, 10);
+	assert(server.surface_outputs_dirty);
+	owl_update_surface_outputs(&server);
+	assert(surface->output == &other && surface->sent_scale == 1.5f);
+	owl_window_move(&window, window.x, window.y);
+	assert(!server.surface_outputs_dirty);
+	owl_window_set_output(&window, output);
+	owl_window_move(&window, 0, 0);
+	owl_update_surface_outputs(&server);
+	assert(surface->output == output && surface->sent_scale == output->scale);
+	server.outputs[--server.output_count] = NULL;
+	window.resize_output = output;
 	output->layout_waiting = 1;
 	output->current_bo = (struct gbm_bo *)output;
 	owl_render_frame(&server, output);
@@ -175,6 +192,27 @@ int main(void) {
 	assert(dropped.discarded && !dropped.presented);
 
 	feedback_result detached = {0}, unsampled = {0};
+	// A hidden client's callback survives unrelated output frames and resumes
+	// on reveal even when headless mode has no output frame to deliver it.
+	bool frame_done = false;
+	surface->window = &window;
+	server.headless = true;
+	owl_window_set_hidden(&window, true);
+	assert(wl_callback_add_listener(wl_surface_frame(client_surface), &sync_listener, &frame_done) == 0);
+	wl_surface_commit(client_surface);
+	exchange(&server, client);
+	assert(!server.frame_callback_pending && !wl_list_empty(&server.callback_surfaces));
+	owl_surface_send_frame_done(&server, 123);
+	exchange(&server, client);
+	assert(!frame_done);
+	owl_window_set_hidden(&window, false);
+	assert(server.frame_callback_pending);
+	while (server.frame_callback_pending) assert(wl_event_loop_dispatch(server.event_loop, -1) == 0);
+	exchange(&server, client);
+	assert(frame_done && wl_list_empty(&server.callback_surfaces));
+	surface->window = NULL;
+	server.headless = false;
+
 	request_feedback(&globals, client_surface, &unsampled);
 	wl_surface_commit(client_surface);
 	exchange(&server, client);

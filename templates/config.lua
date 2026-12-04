@@ -23,8 +23,11 @@ oxwc.set_floating_position("center")
 
 -- Appearance
 oxwc.animations.set_duration(160) -- Milliseconds. Zero disables animations.
+oxwc.animations.set_workspace(true) -- Set false for instant workspace switches.
 oxwc.border.set_width(2)
 oxwc.border.set_radius(8) -- Set to 0 for square corners.
+-- oxwc.shadow.set({ radius = 16, opacity = 0.24 }) -- Floating windows.
+-- oxwc.inactive_dim.set(0.12) -- Reduce inactive window brightness by 12%.
 oxwc.border.set_focused_color("#afada3")
 oxwc.border.set_unfocused_color("#4d4d4d")
 oxwc.gaps.set(10, 10) -- Inner and outer gaps.
@@ -32,6 +35,10 @@ oxwc.gaps.set_smart(false)
 -- Blur applies to windows with blur = true and a translucent app background.
 oxwc.blur.set_strength(2) -- Range 0–2. Zero disables blur.
 oxwc.blur.set_passes(1)
+
+-- Layer effects match the namespace exactly. Blur shows through translucent backgrounds.
+-- oxwc.layer.rule({ namespace = "waybar", radius = 8, blur = true })
+-- oxwc.layer.rule({ namespace = "fuzzel", radius = 12, shadow = true, blur = true })
 
 -- Input and focus
 oxwc.set_warp_cursor(true)

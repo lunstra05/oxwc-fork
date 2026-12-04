@@ -33,6 +33,7 @@ static void set_floating(oxwc_server *server, oxwc_toplevel *t, bool floating);
 static void update_workspace_states(oxwc_server *server);
 static void update_workspace_clients(oxwc_server *server);
 static void broadcast_layout(oxwc_server *server);
+static void warp_to_focused(oxwc_server *server);
 
 static uint64_t get_time_ms(void) {
 	struct timespec ts;
@@ -180,7 +181,7 @@ static int anim_tick(void *data) {
 		oxwc_output_state *state = &server->output_states[i];
 		if (!state->scroll_anim.active) continue;
 
-		any_active = true;
+		int previous_offset = state->scroll_offset;
 		double t = (get_time_ms() - state->scroll_anim.start_time_ms) / 1000.0;
 		double pos = spring_calc(&state->scroll_anim, t);
 		double diff = fabs(pos - state->scroll_anim.to);
@@ -190,9 +191,10 @@ static int anim_tick(void *data) {
 			anim_stop(state);
 		} else {
 			state->scroll_offset = (int)pos;
+			any_active = true;
 		}
 
-		arrange_output(server, state->output, false);
+		if (state->scroll_offset != previous_offset) arrange_output(server, state->output, false);
 	}
 
 	if (any_active) {
@@ -201,7 +203,6 @@ static int anim_tick(void *data) {
 		wl_event_source_timer_update(server->anim_timer, 0);
 	}
 
-	owl_display_request_frame(server->display);
 	return 0;
 }
 
@@ -222,6 +223,13 @@ static bool is_tiled_on(oxwc_toplevel *toplevel, owl_output *output) {
 
 static bool is_focusable_on(oxwc_toplevel *toplevel, owl_output *output) {
 	return is_visible(toplevel) && toplevel->output == output && !toplevel->is_fullscreen;
+}
+
+static oxwc_toplevel *visible_fullscreen_on(oxwc_server *server, owl_output *output) {
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+		if (t->output == output && t->is_fullscreen && is_visible(t)) return t;
+	}
+	return NULL;
 }
 
 static int exclusive_extent(int zone, int margin, int available) {
@@ -454,6 +462,7 @@ static void arrange_output_layout(
 	if (!state) return;
 
 	rect area = server_get_usable_area(server, output);
+	output->tiled_area = (owl_box){area.x, area.y, area.w, area.h};
 	if (area.w <= 0 || area.h <= 0) return;
 	owl_output_request_frame(output);
 	ipc_geometry_changed(server);
@@ -462,22 +471,21 @@ static void arrange_output_layout(
 
 	for (t = server->toplevels; t; t = t->next) {
 		if (t->output != output) continue;
-		t->window->output = (t->is_floating && !t->is_fullscreen) ? NULL : output;
-		t->window->hidden = !is_visible(t);
+		owl_window_set_output(t->window, (t->is_floating && !t->is_fullscreen) ? NULL : output);
+		owl_window_set_hidden(t->window, !is_visible(t));
 		if (t->window->hidden) {
 			owl_window_stop_animation(t->window);
 			owl_window_end_resize_wait(t->window);
-			owl_window_move(t->window, -9999, -9999);
 		}
 	}
 
-	for (t = server->toplevels; t; t = t->next) {
-		if (t->output == output && is_visible(t) && t->is_fullscreen) {
-			owl_window_set_tiled(t->window, false);
-			place_for_layout(t->window, output->x, output->y, output->width, output->height, wait_for_resize);
-			owl_window_raise(t->window);
-			return;
-		}
+	oxwc_toplevel *fullscreen = visible_fullscreen_on(server, output);
+	if (fullscreen) {
+		owl_window_set_tiled(fullscreen->window, false);
+		place_for_layout(fullscreen->window, output->x, output->y,
+		                 output->width, output->height, wait_for_resize);
+		owl_window_raise(fullscreen->window);
+		return;
 	}
 
 	for (t = server->toplevels; t; t = t->next) {
@@ -535,7 +543,6 @@ void server_format_output(oxwc_server *server, oxwc_output_state *state, char *l
 }
 
 static void server_broadcast_outputs(oxwc_server *server) {
-	static char sent[OXWC_MAX_OUTPUTS][512];
 	ipc_state_changed(server);
 	if (!server->ipc_subscriber_count) return;
 	for (int i = 0; i < server->output_count; i++) {
@@ -543,8 +550,8 @@ static void server_broadcast_outputs(oxwc_server *server) {
 		if (!state->output || !state->output->name) continue;
 		char line[512];
 		server_format_output(server, state, line, sizeof(line));
-		if (strcmp(line, sent[i]) == 0) continue;
-		snprintf(sent[i], sizeof(sent[i]), "%s", line);
+		if (strcmp(line, state->last_output_event) == 0) continue;
+		snprintf(state->last_output_event, sizeof(state->last_output_event), "%s", line);
 		ipc_broadcast(server, "%s", line);
 	}
 }
@@ -663,20 +670,44 @@ static void focus_first_visible(oxwc_server *server) {
 	if (state) state->focused = NULL;
 }
 
-static void set_output_tagset(oxwc_server *server, oxwc_output_state *state, unsigned int tagset) {
-	if (!state) return;
+static bool set_output_tagset(oxwc_server *server, oxwc_output_state *state, unsigned int tagset) {
+	if (!state) return false;
 	tagset &= all_tags_mask(server);
-	if (!tagset || tagset == state->tagset) return;
+	if (!tagset || tagset == state->tagset) return false;
+	int previous_tag = tag_index_on(server, state);
+	anim_stop(state);
 	state->prev_tagset = state->tagset;
 	state->tagset = tagset;
 	update_workspace_states(server);
+	oxwc_toplevel *fullscreen = visible_fullscreen_on(server, server->active_output);
+	if (fullscreen) toplevel_focus(fullscreen);
+	else focus_first_visible(server);
 	arrange_layout(server, true);
-	focus_first_visible(server);
+	int direction = tag_index_on(server, state) >= previous_tag ? 1 : -1;
+	bool started = false;
+	if (server->config.workspace_animations && server->config.animation_duration_ms > 0) {
+		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+			if (t->output == state->output && (t->tags & tagset) && !(t->tags & state->prev_tagset)) {
+				if (!started) owl_output_animate_workspace(state->output, direction);
+				owl_window_animate_workspace(t->window, state->output);
+				started = true;
+			}
+		}
+	}
+	if (!started) owl_output_animate_workspace(state->output, 0);
 	broadcast_layout(server);
+	return true;
+}
+
+static void warp_after_workspace_switch(oxwc_server *server) {
+	if (server->config.warp_cursor && server->cursor_mode == OXWC_CURSOR_PASSTHROUGH &&
+	    get_focused(server)) warp_to_focused(server);
 }
 
 static void set_tagset(oxwc_server *server, unsigned int tagset) {
-	set_output_tagset(server, get_active_state(server), tagset);
+	if (set_output_tagset(server, get_active_state(server), tagset)) {
+		warp_after_workspace_switch(server);
+	}
 }
 
 static void view_tag(oxwc_server *server, int tag_idx) {
@@ -1137,6 +1168,8 @@ static void on_window_fullscreen(owl_display *display, owl_window *window, void 
 		toplevel_focus(toplevel);
 	}
 	arrange_layout(server, true);
+	// A fullscreen change can affect rounding even when the geometry stays put.
+	owl_window_animate_layout(window);
 }
 
 static void on_window_destroy(owl_display *display, owl_window *window, void *data) {
@@ -1301,6 +1334,26 @@ static void on_workspace_activate(owl_display *display, owl_workspace *workspace
 }
 
 static void on_workspace_deactivate(owl_display *display, owl_workspace *workspace, void *data) {
+}
+
+static void apply_layer_rule(owl_display *display, owl_layer_surface *surface, void *data) {
+	oxwc_server *server = data;
+	oxwc_config *config = &server->config;
+	surface->corner_radius = 0;
+	surface->shadow_radius = 0;
+	surface->shadow_opacity = 0;
+	surface->blur_background = false;
+	for (int i = config->layer_rule_count - 1; surface->namespace && i >= 0; i--) {
+		const oxwc_layer_rule *rule = &config->layer_rules[i];
+		if (strcmp(rule->namespace, surface->namespace) != 0) continue;
+		surface->corner_radius = rule->radius;
+		surface->blur_background = rule->blur;
+		if (rule->shadow) {
+			surface->shadow_radius = config->shadow_configured ? config->shadow_radius : 16;
+			surface->shadow_opacity = config->shadow_configured ? config->shadow_opacity : 0.24f;
+		}
+		break;
+	}
 }
 
 static void on_layer_surface_layout_change(owl_display *display, owl_layer_surface *surface, void *data) {
@@ -1627,8 +1680,14 @@ static void sync_workspaces(oxwc_server *server) {
 
 static void apply_display_config(oxwc_server *server) {
 	owl_set_animation_duration(server->display, server->config.animation_duration_ms);
+	if (!server->config.workspace_animations) {
+		for (int i = 0; i < server->output_count; i++)
+			owl_output_animate_workspace(server->output_states[i].output, 0);
+	}
 	owl_set_background_blur(server->display, server->config.blur_strength, server->config.blur_passes);
 	owl_set_corner_radius(server->display, server->config.corner_radius);
+	owl_set_shadow(server->display, server->config.shadow_radius, server->config.shadow_opacity);
+	owl_set_inactive_dim(server->display, server->config.inactive_dim);
 	owl_set_keyboard_repeat(server->display, server->config.repeat_rate, server->config.repeat_delay);
 	owl_set_keyboard_layout(server->display, server->config.xkb_layout,
 	                        server->config.xkb_variant, server->config.xkb_options);
@@ -1649,6 +1708,9 @@ static void apply_display_config(oxwc_server *server) {
 void server_apply_config(oxwc_server *server) {
 	server->ipc_config_generation++;
 	apply_display_config(server);
+	int layer_count;
+	owl_layer_surface **layers = owl_display_get_layer_surfaces(server->display, &layer_count);
+	for (int i = 0; i < layer_count; i++) apply_layer_rule(server->display, layers[i], server);
 
 	for (int i = 0; i < server->output_count; i++) {
 		apply_output_config(server, server->output_states[i].output);
@@ -1696,6 +1758,7 @@ bool server_init(oxwc_server *server, const char *config_path) {
 	owl_set_workspace_callback(server->display, OWL_WORKSPACE_EVENT_ACTIVATE, on_workspace_activate, server);
 	owl_set_workspace_callback(server->display, OWL_WORKSPACE_EVENT_DEACTIVATE, on_workspace_deactivate, server);
 
+	owl_set_layer_surface_callback(server->display, OWL_LAYER_SURFACE_EVENT_CREATE, apply_layer_rule, server);
 	owl_set_layer_surface_callback(server->display, OWL_LAYER_SURFACE_EVENT_MAP,
 	                               on_layer_surface_layout_change, server);
 	owl_set_layer_surface_callback(server->display, OWL_LAYER_SURFACE_EVENT_UNMAP, on_layer_surface_unmap, server);
@@ -2085,14 +2148,19 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 		arrange(server);
 		break;
 	case ACTIVATE_WORKSPACE:
-	case TOGGLE_WORKSPACE:
+	case TOGGLE_WORKSPACE: {
 		if (operation == TOGGLE_WORKSPACE) tag ^= state->tagset;
 		if (!tag) return "cannot deselect the last workspace";
+		bool switched_output = state->output != server->active_output;
 		set_active_output(server, state->output);
-		set_output_tagset(server, state, tag);
-		focus_first_visible(server);
-		arrange(server);
+		bool switched_workspace = set_output_tagset(server, state, tag);
+		if (!switched_workspace) {
+			focus_first_visible(server);
+			arrange(server);
+		}
+		if (switched_workspace || switched_output) warp_after_workspace_switch(server);
 		break;
+	}
 	case SET_LAYOUT: {
 		oxwc_layout layout = config_layout_from_name(args[1]);
 		if (layout == OXWC_LAYOUT_ERROR) return "invalid layout";

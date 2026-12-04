@@ -100,6 +100,12 @@ typedef struct {
 	float width;
 } oxwc_window_rule;
 
+typedef struct {
+	char *namespace;
+	int radius;
+	bool shadow, blur;
+} oxwc_layer_rule;
+
 typedef enum {
 	OXWC_TRANSFORM_NORMAL,
 	OXWC_TRANSFORM_90,
@@ -132,7 +138,12 @@ typedef struct {
 	bool gaps_enabled;
 	int border_width;
 	int corner_radius;
+	int shadow_radius;
+	float shadow_opacity;
+	bool shadow_configured;
+	float inactive_dim;
 	int animation_duration_ms;
+	bool workspace_animations;
 	float border_focused[4];
 	float border_unfocused[4];
 	float blur_strength;
@@ -175,6 +186,8 @@ typedef struct {
 
 	oxwc_window_rule window_rules[OXWC_MAX_WINDOW_RULES];
 	int window_rule_count;
+	oxwc_layer_rule layer_rules[OXWC_MAX_WINDOW_RULES];
+	int layer_rule_count;
 
 	oxwc_keybind keybinds[OXWC_MAX_KEYBINDS];
 	int keybind_count;

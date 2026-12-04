@@ -253,6 +253,7 @@ static void xwindow_remove_owl_window(owl_xwayland *xwayland, owl_xwindow *xwind
 	wl_list_remove(&window->link);
 	display->window_count--;
 
+	if (window->surface && window->surface->window == window) window->surface->window = NULL;
 	free(window->title);
 	free(window->app_id);
 	free(window);
@@ -397,6 +398,7 @@ static void xwindow_pair(owl_xwayland *xwayland, owl_xwindow *xwindow, owl_surfa
 
 	window->display = display;
 	window->surface = surface;
+	surface->window = window;
 	window->xwayland = true;
 	window->override_redirect = xwindow->override_redirect;
 	window->x11_id = xwindow->id;
@@ -408,6 +410,7 @@ static void xwindow_pair(owl_xwayland *xwayland, owl_xwindow *xwindow, owl_surfa
 		&window->width, &window->height);
 	if (output) owl_surface_set_output(surface, output);
 
+	display->surface_outputs_dirty = true;
 	wl_list_insert(&display->windows, &window->link);
 	display->window_count++;
 
@@ -536,8 +539,8 @@ static bool rect_on_any_output(
 }
 
 /**
- * windows on a hidden tag are parked off screen and the x client is not told.
- * wine unmaps a window it thinks left the screen
+ * Keep the last visible X11 geometry while a window is hidden or scrolled
+ * off screen. Some clients unmap themselves after an off-screen configure.
  */
 void owl_xwayland_window_configure(
         owl_window *window,
@@ -547,7 +550,7 @@ void owl_xwayland_window_configure(
         int height
     ) {
 	owl_xwayland *xwayland = window->display->xwayland;
-	if (!xwayland || !xwayland->xcb) return;
+	if (window->hidden || !xwayland || !xwayland->xcb) return;
 
 	owl_xwindow *xwindow = xwindow_find(xwayland, window->x11_id);
 	if (!xwindow) return;
@@ -819,6 +822,7 @@ static void handle_configure_notify(owl_xwayland *xwayland, xcb_configure_notify
 
 	if (xwindow->window && xwindow->window->override_redirect) {
 		owl_window *window = xwindow->window;
+		xwayland->display->surface_outputs_dirty = true;
 		window->x = event->x;
 		window->y = event->y;
 		window->width = event->width;

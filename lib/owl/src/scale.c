@@ -120,6 +120,7 @@ static owl_output *window_output(owl_display *display, owl_window *window) {
 }
 
 void owl_update_surface_outputs(owl_display *display) {
+	display->surface_outputs_dirty = false;
 	owl_window *window;
 	wl_list_for_each(window, &display->windows, link) {
 		owl_surface_set_output(window->surface, window_output(display, window));

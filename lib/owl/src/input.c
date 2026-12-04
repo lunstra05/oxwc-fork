@@ -173,7 +173,8 @@ static owl_window *find_window_at(
             window->popup || window->fullscreen != fullscreen) {
             continue;
         }
-        if (window->output && window->output != output) continue;
+        owl_output *assigned = owl_window_render_output(window);
+        if (assigned && assigned != output) continue;
         owl_box box = owl_window_get_visible_box(window);
         if (x >= box.x && x < box.x + box.width &&
             y >= box.y && y < box.y + box.height) {
@@ -337,12 +338,13 @@ static void pointer_moved(owl_display *display) {
     update_pointer_focus(display);
 
     owl_output *pointer_output = owl_output_at(display, (int)display->pointer_x, (int)display->pointer_y);
-    if (display->pointer_output && display->pointer_output != pointer_output) {
-        owl_output_request_frame(display->pointer_output);
-    }
+    bool crossed = display->pointer_output != pointer_output;
+    display->surface_outputs_dirty |= crossed;
     display->pointer_output = pointer_output;
-    if (pointer_output) {
-        owl_output_request_frame(pointer_output);
+    for (int i = 0; i < display->output_count; i++) {
+        owl_output *out = display->outputs[i];
+        if (!out->powered_off && !owl_drm_cursor_move(out) && (crossed || out == pointer_output))
+            owl_output_request_frame(out);
     }
 
     struct owl_input input = {
@@ -940,6 +942,7 @@ static void pointer_set_cursor(
     input_debug("  cursor surface=%p has_content=%d\n",
                 (void *)cursor_surface, cursor_surface->has_content);
 
+    display->surface_outputs_dirty |= display->cursor_surface != cursor_surface;
     display->cursor_surface = cursor_surface;
     display->cursor_hotspot_x = hotspot_x;
     display->cursor_hotspot_y = hotspot_y;

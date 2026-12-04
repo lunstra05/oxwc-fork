@@ -147,6 +147,8 @@ typedef struct owl_surface {
 	struct wl_list children;
 	struct wl_list child_link;
 	struct wl_list presentation_link;
+	struct wl_list callback_link;
+	owl_window *window;
 	bool input_region_set;
 	struct wl_list input_region;
 } owl_surface;
@@ -369,6 +371,8 @@ struct owl_display {
 	bool headless;
 	struct wl_event_source *frame_callback_timer;
 	bool frame_callback_pending;
+	bool surface_outputs_dirty;
+	struct wl_list callback_surfaces;
 	struct wl_event_source *render_stats_timer;
 	struct {
 		uint64_t frames, requests, surface_updates, skipped_updates;
@@ -383,8 +387,12 @@ struct owl_display {
 	void *egl_config;
 	float blur_strength;
 	int animation_duration_ms;
+	uint64_t workspace_animation_id;
 	int blur_passes;
 	int corner_radius;
+	int shadow_radius;
+	float shadow_opacity;
+	float inactive_dim;
 
 	struct libinput *libinput;
 	struct udev *udev;
@@ -591,6 +599,9 @@ void owl_surface_init(owl_display *display);
 void owl_surface_cleanup(owl_display *display);
 owl_surface *owl_surface_from_resource(struct wl_resource *resource);
 void owl_surface_send_frame_done(owl_display *display, uint32_t time);
+bool owl_drm_cursor_prepare(owl_output *output, bool capture);
+bool owl_drm_cursor_move(owl_output *output);
+void owl_drm_cursor_reset(owl_output *output);
 void owl_output_drop_buffers(owl_output *output);
 
 void owl_xdg_shell_init(owl_display *display);
@@ -623,7 +634,8 @@ void owl_seat_send_pointer_motion(owl_display *display, double x, double y);
 void owl_seat_send_pointer_button(owl_display *display, uint32_t button, uint32_t state);
 void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll);
 
-void owl_popup_get_position(owl_popup *popup, int *x, int *y);
+void owl_popup_get_position(owl_popup *popup, float *x, float *y);
+owl_output *owl_window_render_output(owl_window *window);
 owl_window *owl_popup_root_window(owl_popup *popup);
 bool owl_popup_surface_at(
         owl_display *display,

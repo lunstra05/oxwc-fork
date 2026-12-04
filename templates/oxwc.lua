@@ -267,6 +267,28 @@ function oxwc.border.set_focused_color(color) end
 ---@param color string "#rrggbb"
 function oxwc.border.set_unfocused_color(color) end
 
+---@class oxwc.shadow
+oxwc.shadow = {}
+
+---Enable floating-window shadows. A radius or opacity of zero disables them.
+---@param options { radius?: integer, opacity?: number } Radius 0–64 logical pixels (default 16), opacity 0–1 (default 0.24).
+function oxwc.shadow.set(options) end
+
+---@class oxwc.layer
+oxwc.layer = {}
+
+---Set visual effects on bottom, top, and overlay surfaces with this exact namespace.
+---The last matching rule wins. Blur samples the wallpaper and shares oxwc.blur settings.
+---@param options { namespace: string, radius?: integer, shadow?: boolean, blur?: boolean }
+function oxwc.layer.rule(options) end
+
+---@class oxwc.inactive_dim
+oxwc.inactive_dim = {}
+
+---Reduce the brightness of inactive windows. Defaults to 0 (disabled).
+---@param dim number From 0 through 0.5
+function oxwc.inactive_dim.set(dim) end
+
 ---@class oxwc.gaps
 oxwc.gaps = {}
 
@@ -297,6 +319,10 @@ oxwc.animations = {}
 ---Set the window animation duration in milliseconds. Defaults to 0 (disabled).
 ---@param duration integer
 function oxwc.animations.set_duration(duration) end
+
+---Animate windows entering a workspace using the configured duration. Defaults to true.
+---@param enabled boolean
+function oxwc.animations.set_workspace(enabled) end
 
 ---@class oxwc.blur
 oxwc.blur = {}

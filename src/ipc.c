@@ -37,7 +37,10 @@ static void ipc_client_close(oxwc_ipc_client *client) {
 	if (client->source) wl_event_source_remove(client->source);
 	close(client->fd);
 	free(client->out);
-	if (client->subscribed) server->ipc_subscriber_count--;
+	if (client->subscribed && --server->ipc_subscriber_count == 0) {
+		for (int i = 0; i < server->output_count; i++)
+			server->output_states[i].last_output_event[0] = 0;
+	}
 	if (client->watch && --server->ipc_watch_count == 0) {
 		if (server->ipc_state_pending) {
 			wl_event_source_timer_update(server->ipc_state_timer, 0);

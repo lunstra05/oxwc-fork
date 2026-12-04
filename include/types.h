@@ -69,6 +69,7 @@ typedef struct {
 	owl_output *output;
 	unsigned int tagset;
 	unsigned int prev_tagset;
+	char last_output_event[512];
 	oxwc_tag_state tag_states[OXWC_MAX_TAGS];
 	int scroll_offset;
 	oxwc_toplevel *focused;

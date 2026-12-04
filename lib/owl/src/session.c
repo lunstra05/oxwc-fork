@@ -55,6 +55,7 @@ static void on_disable_seat(struct libseat *seat, void *userdata) {
 	if (!display->session) return;
 
 	if (display->libinput) libinput_suspend(display->libinput);
+	for (int i = 0; i < display->output_count; i++) owl_drm_cursor_reset(display->outputs[i]);
 	if (display->drm_fd >= 0) drmDropMaster(display->drm_fd);
 	display->session->active = false;
 	libseat_disable_seat(seat);

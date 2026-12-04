@@ -125,6 +125,7 @@ owl = static_library(
   files(
     'lib/owl/src/owl.c',
     'lib/owl/src/render.c',
+    'lib/owl/src/drm_cursor.c',
     'lib/owl/src/presentation.c',
     'lib/owl/src/input.c',
     'lib/owl/src/session.c',
@@ -180,3 +181,10 @@ if wayland_client.found()
     dependencies: [owl_dep, wayland_server, wayland_client, xkbcommon, libdrm],
   ))
 endif
+
+test('drm-cursor', executable(
+  'test-drm-cursor',
+  'tests/drm_cursor.c',
+  dependencies: [owl_dep, libdrm, gbm],
+  c_args: ['-Wno-unused-parameter'],
+))

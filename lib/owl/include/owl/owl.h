@@ -147,11 +147,16 @@ typedef struct owl_input {
 	int pointer_y;
 } owl_input;
 
+typedef struct {
+	float x, y, width, height;
+} owl_box;
+
 typedef struct owl_output {
 	int x;
 	int y;
 	int width;
 	int height;
+	owl_box tiled_area;
 	int pixel_width;
 	int pixel_height;
 	float scale;
@@ -165,6 +170,7 @@ typedef struct owl_output {
 	void *egl_surface;
 	uint32_t framebuffer_id;
 	struct gbm_bo *current_bo;
+	struct owl_drm_cursor *drm_cursor;
 	struct gbm_bo *next_bo;
 	bool page_flip_pending;
 	uintptr_t page_flip_token;
@@ -179,11 +185,14 @@ typedef struct owl_output {
 	struct owl_blur_buffers *blur_buffers;
 	struct owl_close_animation *close_animations;
 	uint64_t background_revision;
+	struct {
+		uint64_t id;
+		uint32_t start_ms;
+		float distance, offset;
+		int duration_ms;
+		bool started;
+	} workspace_animation;
 } owl_output;
-
-typedef struct {
-	float x, y, width, height;
-} owl_box;
 
 typedef struct owl_window {
 	int x;
@@ -233,8 +242,10 @@ typedef struct owl_window {
 	bool waiting_for_first_frame;
 	struct {
 		owl_box from, painted;
+		float from_radius, painted_radius;
 		uint32_t start_ms;
 		int border_width, duration_ms;
+		uint64_t workspace_id;
 		bool active, opening, entering, started, painted_valid;
 	} animation;
 	struct wl_list link;
@@ -262,6 +273,9 @@ typedef struct owl_layer_surface {
 	int32_t height;
 	char *namespace;
 	bool mapped;
+	int corner_radius, shadow_radius;
+	float shadow_opacity;
+	bool blur_background;
 
 	owl_display *display;
 	owl_surface *surface;
@@ -320,9 +334,13 @@ void owl_window_end_resize_wait(owl_window *window);
 bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
 owl_box owl_window_get_visible_box(owl_window *window);
 void owl_window_animate_layout(owl_window *window);
+void owl_output_animate_workspace(owl_output *output, int direction);
+void owl_window_animate_workspace(owl_window *window, owl_output *output);
 void owl_window_stop_animation(owl_window *window);
 void owl_window_close(owl_window *window);
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen);
+void owl_window_set_output(owl_window *window, owl_output *output);
+void owl_window_set_hidden(owl_window *window, bool hidden);
 void owl_window_set_tiled(owl_window *window, bool tiled);
 void owl_window_raise(owl_window *window);
 bool owl_display_popup_at(owl_display *display, int x, int y);
@@ -407,6 +425,8 @@ void owl_set_lock_callback(owl_display *display, owl_lock_callback callback, voi
 void owl_set_background_blur(owl_display *display, float strength, int passes);
 void owl_set_animation_duration(owl_display *display, int duration_ms);
 void owl_set_corner_radius(owl_display *display, int radius);
+void owl_set_shadow(owl_display *display, int radius, float opacity);
+void owl_set_inactive_dim(owl_display *display, float dim);
 void owl_render_window_border(owl_window *window, int width, const float color[4]);
 void owl_output_request_frame(owl_output *output);
 

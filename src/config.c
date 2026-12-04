@@ -147,6 +147,7 @@ static void config_set_defaults(oxwc_config *config) {
 	config->gap_inner = 5;
 	config->gap_outer = 5;
 	config->smart_gaps = false;
+	config->workspace_animations = true;
 	config->gaps_enabled = true;
 	config->border_width = 2;
 	config->blur_strength = 1.0f;
@@ -180,6 +181,7 @@ static void config_set_defaults(oxwc_config *config) {
 }
 
 static void config_free_strings(oxwc_config *config) {
+	for (int i = 0; i < config->layer_rule_count; i++) free(config->layer_rules[i].namespace);
 	for (int i = 0; i < config->window_rule_count; i++) {
 		free(config->window_rules[i].app_id);
 		free(config->window_rules[i].title);
@@ -560,6 +562,27 @@ static int l_border_set_unfocused_color(lua_State *L) {
 	return 0;
 }
 
+static int l_shadow_set(lua_State *L) {
+	luaL_checktype(L, 1, LUA_TTABLE);
+	lua_getfield(L, 1, "radius");
+	lua_Integer radius = luaL_optinteger(L, -1, 16);
+	lua_getfield(L, 1, "opacity");
+	lua_Number opacity = luaL_optnumber(L, -1, 0.24);
+	luaL_argcheck(L, radius >= 0 && radius <= 64, 1, "shadow radius must be between 0 and 64");
+	luaL_argcheck(L, opacity >= 0 && opacity <= 1, 1, "shadow opacity must be between 0 and 1");
+	cfg(L)->shadow_radius = (int)radius;
+	cfg(L)->shadow_opacity = (float)opacity;
+	cfg(L)->shadow_configured = true;
+	return 0;
+}
+
+static int l_inactive_dim_set(lua_State *L) {
+	lua_Number dim = luaL_checknumber(L, 1);
+	luaL_argcheck(L, dim >= 0 && dim <= 0.5, 1, "expected a dim amount between 0 and 0.5");
+	cfg(L)->inactive_dim = (float)dim;
+	return 0;
+}
+
 static int l_gaps_set_inner(lua_State *L) {
 	cfg(L)->gap_inner = (int)luaL_checkinteger(L, 1);
 	return 0;
@@ -598,6 +621,12 @@ static int l_animations_set_duration(lua_State *L) {
 	lua_Integer duration = luaL_checkinteger(L, 1);
 	luaL_argcheck(L, duration >= 0 && duration <= 5000, 1, "expected a duration between 0 and 5000 ms");
 	cfg(L)->animation_duration_ms = (int)duration;
+	return 0;
+}
+
+static int l_animations_set_workspace(lua_State *L) {
+	luaL_checktype(L, 1, LUA_TBOOLEAN);
+	cfg(L)->workspace_animations = lua_toboolean(L, 1);
 	return 0;
 }
 
@@ -652,6 +681,28 @@ static int l_input_mouse(lua_State *L) {
 	luaL_checktype(L, 1, LUA_TTABLE);
 	oxwc_config *config = cfg(L);
 	config->scroll_factor = (float)opt_field_number(L, 1, "scroll_factor", config->scroll_factor);
+	return 0;
+}
+
+static int l_layer_rule(lua_State *L) {
+	luaL_checktype(L, 1, LUA_TTABLE);
+	oxwc_config *config = cfg(L);
+	if (config->layer_rule_count >= OXWC_MAX_WINDOW_RULES)
+		return luaL_error(L, "too many layer rules");
+
+	lua_getfield(L, 1, "namespace");
+	luaL_argcheck(L, lua_type(L, -1) == LUA_TSTRING, 1, "a layer rule needs a namespace string");
+	size_t length;
+	const char *namespace = lua_tolstring(L, -1, &length);
+	luaL_argcheck(L, length > 0 && strlen(namespace) == length, 1, "invalid layer namespace");
+	lua_getfield(L, 1, "radius");
+	lua_Integer radius = luaL_optinteger(L, -1, 0);
+	luaL_argcheck(L, radius >= 0 && radius <= 256, 1, "radius must be between 0 and 256");
+	bool shadow = opt_field_bool(L, 1, "shadow", false);
+	bool blur = opt_field_bool(L, 1, "blur", false);
+	char *name = strdup(namespace);
+	if (!name) return luaL_error(L, "could not allocate layer rule");
+	config->layer_rules[config->layer_rule_count++] = (oxwc_layer_rule){name, (int)radius, shadow, blur};
 	return 0;
 }
 
@@ -929,8 +980,24 @@ static const luaL_Reg blur_funcs[] = {
 	{NULL, NULL},
 };
 
+static const luaL_Reg layer_funcs[] = {
+	{"rule", l_layer_rule},
+	{NULL, NULL},
+};
+
+static const luaL_Reg shadow_funcs[] = {
+	{"set", l_shadow_set},
+	{NULL, NULL},
+};
+
+static const luaL_Reg inactive_dim_funcs[] = {
+	{"set", l_inactive_dim_set},
+	{NULL, NULL},
+};
+
 static const luaL_Reg animation_funcs[] = {
 	{"set_duration", l_animations_set_duration},
+	{"set_workspace", l_animations_set_workspace},
 	{NULL, NULL},
 };
 
@@ -980,6 +1047,9 @@ static void register_api(lua_State *L) {
 	register_module(L, "border", border_funcs);
 	register_module(L, "gaps", gaps_funcs);
 	register_module(L, "blur", blur_funcs);
+	register_module(L, "shadow", shadow_funcs);
+	register_module(L, "layer", layer_funcs);
+	register_module(L, "inactive_dim", inactive_dim_funcs);
 	register_module(L, "animations", animation_funcs);
 	register_module(L, "input", input_funcs);
 	register_module(L, "rule", rule_funcs);
