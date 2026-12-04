@@ -15,7 +15,10 @@ bool server_dispatch(
         const char *str_arg
     );
 oxwc_layout server_current_layout(oxwc_server *server);
-void server_broadcast_outputs(oxwc_server *server, bool force);
+void server_format_output(oxwc_server *server, oxwc_output_state *state, char *line, size_t size);
+oxwc_layout server_output_layout(oxwc_server *server, oxwc_output_state *state);
+rect server_get_usable_area(oxwc_server *server, owl_output *output);
+const char *server_ipc_control(oxwc_server *server, const char *action, char *const args[], int count);
 
 oxwc_toplevel *toplevel_create(oxwc_server *server, owl_window *window);
 void toplevel_destroy(oxwc_toplevel *toplevel);
@@ -39,6 +42,8 @@ void process_cursor_resize(oxwc_server *server, int x, int y);
 bool ipc_init(oxwc_server *server);
 void ipc_cleanup(oxwc_server *server);
 void ipc_broadcast(oxwc_server *server, const char *fmt, ...);
+void ipc_state_changed(oxwc_server *server);
+void ipc_geometry_changed(oxwc_server *server);
 
 extern oxwc_server *g_server;
 

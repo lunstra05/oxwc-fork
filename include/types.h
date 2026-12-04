@@ -84,6 +84,7 @@ typedef struct {
 struct oxwc_toplevel {
 	oxwc_server *server;
 	owl_window *window;
+	uint64_t ipc_id;
 	owl_output *output;
 	unsigned int tags;
 	bool is_fullscreen;
@@ -105,8 +106,13 @@ struct oxwc_ipc_client {
 	int fd;
 	struct wl_event_source *source;
 	bool subscribed;
+	struct ipc_watch *watch;
+	bool closing;
+	bool failed;
 	char buf[1024];
 	size_t buf_len;
+	char *out;
+	size_t out_size, out_offset, out_capacity;
 };
 
 struct oxwc_server {
@@ -138,6 +144,7 @@ struct oxwc_server {
 
 	oxwc_cursor_mode cursor_mode;
 	oxwc_toplevel *grabbed;
+	struct wl_event_source *resize_idle;
 	oxwc_toplevel *hovered;
 	bool warping;
 	double grab_x, grab_y;
@@ -157,6 +164,13 @@ struct oxwc_server {
 	struct wl_event_source *ipc_source;
 	oxwc_ipc_client *ipc_clients[OXWC_MAX_IPC_CLIENTS];
 	int ipc_client_count;
+	int ipc_subscriber_count;
+	int ipc_watch_count;
+	struct wl_event_source *ipc_state_timer;
+	bool ipc_state_pending;
+	bool ipc_metadata_pending;
+	uint64_t ipc_next_window_id;
+	uint64_t ipc_config_generation;
 };
 
 #endif

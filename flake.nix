@@ -22,8 +22,6 @@
       seatd
       xorg.libxcb
       xorg.libXcursor
-      cairo
-      pango
     ];
   in {
     devShells = forAllSystems (pkgs: {

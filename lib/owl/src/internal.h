@@ -108,11 +108,10 @@ typedef struct owl_surface_state {
 	int32_t buffer_scale;
 	bool buffer_attached;
 	struct wl_list frame_callbacks;
-	int32_t damage_x;
-	int32_t damage_y;
-	int32_t damage_width;
-	int32_t damage_height;
+	struct wl_list presentation_feedback;
+	int64_t damage_left, damage_top, damage_right, damage_bottom;
 	bool has_damage;
+	bool full_damage;
 } owl_surface_state;
 
 typedef struct owl_region_op {
@@ -132,6 +131,8 @@ typedef struct owl_surface {
 	uint32_t texture_id;
 	int32_t texture_width;
 	int32_t texture_height;
+	uint32_t shm_texture_format;
+	bool shm_texture_valid;
 	bool has_content;
 	owl_output *output;
 	float sent_scale;
@@ -145,6 +146,7 @@ typedef struct owl_surface {
 	int32_t sub_y;
 	struct wl_list children;
 	struct wl_list child_link;
+	struct wl_list presentation_link;
 	bool input_region_set;
 	struct wl_list input_region;
 } owl_surface;
@@ -171,6 +173,7 @@ typedef struct owl_popup {
 	owl_window *parent_window;
 	struct owl_popup *parent_popup;
 	owl_layer_surface *parent_layer;
+	bool dismissed;
 	owl_positioner positioner;
 	int x;
 	int y;
@@ -364,7 +367,13 @@ struct owl_display {
 	const char *socket_name;
 	bool running;
 	bool headless;
-	struct wl_event_source *headless_frame_timer;
+	struct wl_event_source *frame_callback_timer;
+	bool frame_callback_pending;
+	struct wl_event_source *render_stats_timer;
+	struct {
+		uint64_t frames, requests, surface_updates, skipped_updates;
+		uint64_t shm_uploads, shm_bytes, blur_refreshes;
+	} render_stats;
 
 	owl_session *session;
 	int drm_fd;
@@ -372,6 +381,10 @@ struct owl_display {
 	void *egl_display;
 	void *egl_context;
 	void *egl_config;
+	float blur_strength;
+	int animation_duration_ms;
+	int blur_passes;
+	int corner_radius;
 
 	struct libinput *libinput;
 	struct udev *udev;
@@ -411,17 +424,17 @@ struct owl_display {
 	struct wl_global *subcompositor_global;
 	struct wl_global *data_device_manager_global;
 
-	window_callback_entry window_callbacks[12][OWL_MAX_CALLBACKS];
-	int window_callback_count[12];
+	window_callback_entry window_callbacks[OWL_WINDOW_EVENT_URGENCY_CHANGE + 1][OWL_MAX_CALLBACKS];
+	int window_callback_count[OWL_WINDOW_EVENT_URGENCY_CHANGE + 1];
 
 	input_callback_entry input_callbacks[5][OWL_MAX_CALLBACKS];
 	int input_callback_count[5];
 
-	output_callback_entry output_callbacks[3][OWL_MAX_CALLBACKS];
-	int output_callback_count[3];
+	output_callback_entry output_callbacks[OWL_OUTPUT_EVENT_CHANGED + 1][OWL_MAX_CALLBACKS];
+	int output_callback_count[OWL_OUTPUT_EVENT_CHANGED + 1];
 
-	layer_surface_callback_entry layer_surface_callbacks[4][OWL_MAX_CALLBACKS];
-	int layer_surface_callback_count[4];
+	layer_surface_callback_entry layer_surface_callbacks[OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE + 1][OWL_MAX_CALLBACKS];
+	int layer_surface_callback_count[OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE + 1];
 
 	owl_layer_surface *layer_surfaces[OWL_MAX_LAYER_SURFACES];
 	int layer_surface_count;
@@ -482,6 +495,8 @@ struct owl_display {
 
 	owl_render_callback render_callback;
 	void *render_callback_data;
+	owl_lock_callback lock_callback;
+	void *lock_callback_data;
 
 	struct wl_global *screencopy_manager_global;
 	owl_screencopy_frame *screencopy_frames[OWL_MAX_SCREENCOPY_FRAMES];
@@ -507,6 +522,10 @@ struct owl_display {
 	bool dmabuf_import_supported;
 
 	struct wl_global *viewporter_global;
+	struct wl_global *presentation_global;
+	struct wl_list presentation_surfaces;
+	int32_t presentation_clock;
+	uintptr_t next_page_flip_token;
 
 	struct wl_global *session_lock_manager_global;
 	owl_session_lock *session_lock;
@@ -535,7 +554,18 @@ void owl_scale_init(owl_display *display);
 void owl_scale_cleanup(owl_display *display);
 void owl_scale_output_removed(owl_display *display, owl_output *output);
 void owl_surface_get_size(owl_surface *surface, int *width, int *height);
-void owl_window_end_resize_wait(owl_window *window);
+void owl_render_output_cleanup(owl_output *output);
+void owl_render_animate_close(owl_window *window);
+int owl_output_submit_page_flip(owl_output *output, uint32_t framebuffer);
+void owl_presentation_init(owl_display *display);
+void owl_presentation_cleanup(owl_display *display);
+bool owl_presentation_commit(owl_surface *surface, bool drawable);
+void owl_presentation_surface_clear(owl_surface *surface);
+void owl_presentation_surface_drawn(owl_output *output, owl_surface *surface);
+void owl_presentation_discard_unsampled(owl_output *output);
+void owl_presentation_discard_frame(owl_output *output);
+void owl_presentation_page_flip(owl_output *output, uint32_t sequence, uint32_t sec, uint32_t usec);
+void owl_presentation_modeset(owl_output *output);
 void owl_surface_set_output(owl_surface *surface, owl_output *output);
 void owl_update_surface_outputs(owl_display *display);
 void owl_pointer_constraints_init(owl_display *display);
@@ -604,7 +634,8 @@ bool owl_popup_surface_at(
         double *out_y
     );
 void owl_popup_dismiss_grab(owl_display *display);
-void owl_layer_surface_get_origin(owl_layer_surface *ls, int *x, int *y);
+void owl_layer_surface_get_box(owl_layer_surface *ls, int *x, int *y, int *width, int *height);
+void owl_window_get_preview_scale(owl_window *window, float *x, float *y);
 
 uint32_t owl_render_upload_texture(owl_display *display, owl_surface *surface);
 void owl_render_surface(

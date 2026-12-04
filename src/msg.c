@@ -17,7 +17,11 @@ static int connect_socket(void) {
 			fprintf(stderr, "oxwc-msg: OXWC_SOCKET is not set\n");
 			return -1;
 		}
-		snprintf(buf, sizeof(buf), "%s/oxwc-%s.sock", runtime, display);
+		int length = snprintf(buf, sizeof(buf), "%s/oxwc-%s.sock", runtime, display);
+		if (length < 0 || (size_t)length >= sizeof(buf)) {
+			fprintf(stderr, "oxwc-msg: IPC socket path is too long\n");
+			return -1;
+		}
 		path = buf;
 	}
 
@@ -27,7 +31,13 @@ static int connect_socket(void) {
 	struct sockaddr_un addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
-	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	size_t length = strlen(path);
+	if (length >= sizeof(addr.sun_path)) {
+		fprintf(stderr, "oxwc-msg: IPC socket path is too long\n");
+		close(fd);
+		return -1;
+	}
+	memcpy(addr.sun_path, path, length + 1);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		fprintf(stderr, "oxwc-msg: cannot connect to %s: %s\n", path, strerror(errno));
 		close(fd);
@@ -39,31 +49,48 @@ static int connect_socket(void) {
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		fprintf(stderr, "usage: oxwc-msg <command> [args...]\n"
-		                "commands: layout, windows, keybinds, reload, subscribe, dispatch <action> [arg]\n");
+		                "JSON: get-version, get-state, watch, get-keybinds, control <action> [args...]\n"
+		                "      get-output <name> [summary|windows|geometry], watch-output <name> [summary|windows|geometry]\n"
+		                "legacy: layout, outputs, windows, keybinds, reload, subscribe, dispatch <action> [arg]\n");
 		return 1;
 	}
 
 	int fd = connect_socket();
 	if (fd < 0) return 1;
 
-	char line[1024] = "";
+	char line[1024];
+	size_t length = 0;
 	for (int i = 1; i < argc; i++) {
-		if (i > 1) strncat(line, " ", sizeof(line) - strlen(line) - 1);
-		strncat(line, argv[i], sizeof(line) - strlen(line) - 1);
+		size_t size = strlen(argv[i]);
+		if (strchr(argv[i], '\n') || size + (i > 1) > sizeof(line) - 2 - length) {
+			fprintf(stderr, "oxwc-msg: command is too long or contains a newline\n");
+			close(fd);
+			return 1;
+		}
+		if (i > 1) line[length++] = ' ';
+		memcpy(line + length, argv[i], size);
+		length += size;
 	}
-	strncat(line, "\n", sizeof(line) - strlen(line) - 1);
+	line[length++] = '\n';
 
-	if (write(fd, line, strlen(line)) < 0) {
-		close(fd);
-		return 1;
+	for (size_t sent = 0; sent < length;) {
+		ssize_t n = send(fd, line + sent, length - sent, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) {
+			close(fd);
+			return 1;
+		}
+		sent += (size_t)n;
 	}
 
 	char buf[4096];
 	ssize_t n;
-	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+	while ((n = read(fd, buf, sizeof(buf))) != 0) {
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0) break;
 		fwrite(buf, 1, (size_t)n, stdout);
 		fflush(stdout);
 	}
 	close(fd);
-	return 0;
+	return n < 0;
 }

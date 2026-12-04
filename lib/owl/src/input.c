@@ -169,44 +169,18 @@ static owl_window *find_window_at(
     owl_output *output = owl_output_at(display, x, y);
     owl_window *window;
     wl_list_for_each(window, &display->windows, link) {
-        if (!window->mapped || window->popup || window->fullscreen != fullscreen) {
+        if (!window->mapped || window->hidden || window->waiting_for_first_frame ||
+            window->popup || window->fullscreen != fullscreen) {
             continue;
         }
         if (window->output && window->output != output) continue;
-        if (x >= window->x && x < window->x + window->width &&
-            y >= window->y && y < window->y + window->height) {
+        owl_box box = owl_window_get_visible_box(window);
+        if (x >= box.x && x < box.x + box.width &&
+            y >= box.y && y < box.y + box.height) {
             return window;
         }
     }
     return NULL;
-}
-
-static void get_layer_surface_position(
-        owl_layer_surface *ls,
-        owl_output *output,
-        int *x,
-        int *y
-    ) {
-    int out_w = output->width;
-    int out_h = output->height;
-    int surf_w = ls->configured_width;
-    int surf_h = ls->configured_height;
-
-    if (ls->anchor & OWL_ANCHOR_LEFT) {
-        *x = ls->margin_left;
-    } else if (ls->anchor & OWL_ANCHOR_RIGHT) {
-        *x = out_w - surf_w - ls->margin_right;
-    } else {
-        *x = (out_w - surf_w) / 2;
-    }
-
-    if (ls->anchor & OWL_ANCHOR_TOP) {
-        *y = ls->margin_top;
-    } else if (ls->anchor & OWL_ANCHOR_BOTTOM) {
-        *y = out_h - surf_h - ls->margin_bottom;
-    } else {
-        *y = (out_h - surf_h) / 2;
-    }
 }
 
 static owl_layer_surface *find_layer_surface_at(
@@ -219,19 +193,11 @@ static owl_layer_surface *find_layer_surface_at(
     ) {
     for (int i = display->layer_surface_count - 1; i >= 0; i--) {
         owl_layer_surface *ls = display->layer_surfaces[i];
-        if (!ls || ls->layer != layer || !ls->mapped || !ls->surface) continue;
-        owl_output *output = ls->output;
-        if (!output) continue;
+        if (!ls || ls->layer != layer || !ls->mapped || !ls->output ||
+            !ls->surface || !ls->surface->has_content) continue;
 
-        int w = ls->configured_width;
-        int h = ls->configured_height;
-        if (w <= 0 || h <= 0) continue;
-
-        int x, y;
-        get_layer_surface_position(ls, output, &x, &y);
-        x += output->x;
-        y += output->y;
-
+        int x, y, w, h;
+        owl_layer_surface_get_box(ls, &x, &y, &w, &h);
         if (px >= x && px < x + w && py >= y && py < y + h) {
             *out_x = x;
             *out_y = y;
@@ -276,8 +242,11 @@ static bool window_target_at(
     owl_window *window = find_window_at(display, (int)px, (int)py, fullscreen);
     if (!window || !window->surface) return false;
 
-    double root_x = px - (window->x - window->geometry_x);
-    double root_y = py - (window->y - window->geometry_y);
+    float scale_x, scale_y;
+    owl_window_get_preview_scale(window, &scale_x, &scale_y);
+    owl_box box = owl_window_get_visible_box(window);
+    double root_x = (px - box.x) / scale_x + window->geometry_x;
+    double root_y = (py - box.y) / scale_y + window->geometry_y;
     owl_surface *target = owl_surface_tree_at(window->surface, root_x, root_y, out_x, out_y);
     if (!target) {
         target = window->surface;
@@ -369,11 +338,11 @@ static void pointer_moved(owl_display *display) {
 
     owl_output *pointer_output = owl_output_at(display, (int)display->pointer_x, (int)display->pointer_y);
     if (display->pointer_output && display->pointer_output != pointer_output) {
-        owl_render_frame(display, display->pointer_output);
+        owl_output_request_frame(display->pointer_output);
     }
     display->pointer_output = pointer_output;
     if (pointer_output) {
-        owl_render_frame(display, pointer_output);
+        owl_output_request_frame(pointer_output);
     }
 
     struct owl_input input = {

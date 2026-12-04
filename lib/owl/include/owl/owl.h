@@ -69,6 +69,8 @@ typedef enum {
 	OWL_WINDOW_EVENT_REQUEST_MOVE,
 	OWL_WINDOW_EVENT_REQUEST_RESIZE,
 	OWL_WINDOW_EVENT_ACTIVATE_REQUEST,
+	OWL_WINDOW_EVENT_APP_ID_CHANGE,
+	OWL_WINDOW_EVENT_URGENCY_CHANGE,
 } owl_window_event;
 
 typedef enum {
@@ -83,6 +85,7 @@ typedef enum {
 	OWL_OUTPUT_EVENT_CONNECT,
 	OWL_OUTPUT_EVENT_DISCONNECT,
 	OWL_OUTPUT_EVENT_MODE_CHANGE,
+	OWL_OUTPUT_EVENT_CHANGED,
 } owl_output_event;
 
 typedef enum {
@@ -90,6 +93,7 @@ typedef enum {
 	OWL_LAYER_SURFACE_EVENT_DESTROY,
 	OWL_LAYER_SURFACE_EVENT_MAP,
 	OWL_LAYER_SURFACE_EVENT_UNMAP,
+	OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE,
 } owl_layer_surface_event;
 
 typedef enum {
@@ -163,12 +167,23 @@ typedef struct owl_output {
 	struct gbm_bo *current_bo;
 	struct gbm_bo *next_bo;
 	bool page_flip_pending;
+	uintptr_t page_flip_token;
+	struct wl_list presentation_feedback;
+	uint64_t presentation_sequence;
+	bool presentation_sequence_valid;
 	bool frame_requested;
 	struct wl_event_source *layout_frame_timer;
-	bool layout_frame_timed_out;
+	unsigned int layout_waiting;
 	bool powered_off;
 	struct wl_global *wl_output_global;
+	struct owl_blur_buffers *blur_buffers;
+	struct owl_close_animation *close_animations;
+	uint64_t background_revision;
 } owl_output;
+
+typedef struct {
+	float x, y, width, height;
+} owl_box;
 
 typedef struct owl_window {
 	int x;
@@ -179,12 +194,17 @@ typedef struct owl_window {
 	char *app_id;
 	bool fullscreen;
 	bool focused;
+	bool urgent;
 	bool mapped;
 	bool tiled;
+	bool hidden;
 	bool xwayland;
 	bool override_redirect;
+	bool blur_background;
 	owl_block_out_from block_out_from;
 	uint32_t resize_edges;
+	bool resize_preview;
+	bool resizing;
 	void *user_data;
 	owl_output *output;
 
@@ -198,12 +218,36 @@ typedef struct owl_window {
 	int geometry_y;
 	int geometry_width;
 	int geometry_height;
+	struct {
+		int x, y, width, height;
+		bool set;
+	} pending_geometry;
 	uint32_t pending_serial;
 	bool pending_configure;
-	struct wl_event_source *resize_frame_timer;
+	bool configure_sent;
+	int configured_width, configured_height;
+	unsigned int configured_states;
+	owl_output *resize_output;
+	uint32_t resize_serial, acked_serial, committed_serial;
+	bool configure_ack_pending, configure_committed;
 	bool waiting_for_first_frame;
+	struct {
+		owl_box from, painted;
+		uint32_t start_ms;
+		int border_width, duration_ms;
+		bool active, opening, entering, started, painted_valid;
+	} animation;
 	struct wl_list link;
 } owl_window;
+
+typedef struct owl_layer_state {
+	owl_layer layer;
+	uint32_t anchor;
+	int32_t exclusive_zone;
+	int32_t margin_top, margin_right, margin_bottom, margin_left;
+	owl_keyboard_interactivity keyboard_interactivity;
+	int32_t width, height;
+} owl_layer_state;
 
 typedef struct owl_layer_surface {
 	owl_layer layer;
@@ -227,6 +271,8 @@ typedef struct owl_layer_surface {
 	int32_t configured_height;
 	uint32_t pending_serial;
 	bool initial_configure_sent;
+	owl_layer initial_layer;
+	owl_layer_state pending;
 } owl_layer_surface;
 
 typedef struct owl_workspace {
@@ -248,6 +294,7 @@ typedef void (*owl_layer_surface_callback)(owl_display *display, owl_layer_surfa
 typedef void (*owl_workspace_callback)(owl_display *display, owl_workspace *workspace, void *data);
 typedef void (*owl_gesture_callback)(owl_display *display, owl_gesture *gesture, void *data);
 typedef void (*owl_render_callback)(owl_display *display, owl_window *window, void *data);
+typedef void (*owl_lock_callback)(owl_display *display, void *data);
 
 owl_display *owl_display_create(void);
 void owl_display_destroy(owl_display *display);
@@ -266,8 +313,14 @@ void owl_display_request_frame(owl_display *display);
 void owl_window_focus(owl_window *window);
 void owl_window_move(owl_window *window, int x, int y);
 void owl_window_resize(owl_window *window, int width, int height);
+void owl_window_resize_interactive(owl_window *window, int x, int y, int width, int height);
+void owl_window_set_resizing(owl_window *window, bool resizing);
 void owl_window_wait_for_resize(owl_window *window);
+void owl_window_end_resize_wait(owl_window *window);
 bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
+owl_box owl_window_get_visible_box(owl_window *window);
+void owl_window_animate_layout(owl_window *window);
+void owl_window_stop_animation(owl_window *window);
 void owl_window_close(owl_window *window);
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen);
 void owl_window_set_tiled(owl_window *window, bool tiled);
@@ -293,6 +346,7 @@ void owl_output_set_position(owl_output *output, int x, int y);
 void owl_output_set_scale(owl_output *output, float scale);
 void owl_output_set_power(owl_output *output, bool on);
 bool owl_output_is_powered_off(owl_output *output);
+int owl_output_get_refresh_mhz(const owl_output *output);
 
 owl_workspace *owl_workspace_create(owl_display *display, const char *name);
 void owl_workspace_destroy(owl_workspace *workspace);
@@ -349,6 +403,12 @@ void owl_render_rect(
         float a
     );
 void owl_set_render_callback(owl_display *display, owl_render_callback callback, void *data);
+void owl_set_lock_callback(owl_display *display, owl_lock_callback callback, void *data);
+void owl_set_background_blur(owl_display *display, float strength, int passes);
+void owl_set_animation_duration(owl_display *display, int duration_ms);
+void owl_set_corner_radius(owl_display *display, int radius);
+void owl_render_window_border(owl_window *window, int width, const float color[4]);
+void owl_output_request_frame(owl_output *output);
 
 void owl_set_keyboard_repeat(owl_display *display, int32_t rate, int32_t delay);
 void owl_set_keyboard_layout(

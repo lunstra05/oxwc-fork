@@ -83,8 +83,6 @@ static const struct {
 	{"view-prev-tag",        ACTION_VIEW_PREV_TAG},
 	{"view-next-nonempty",   ACTION_VIEW_NEXT_NONEMPTY},
 	{"view-prev-nonempty",   ACTION_VIEW_PREV_NONEMPTY},
-	{"toggle-bar",           ACTION_TOGGLE_BAR},
-	{"show-keybinds",        ACTION_SHOW_KEYBINDS},
 	{"output-power",         ACTION_OUTPUT_POWER},
 	{"lua",                  ACTION_LUA},
 };
@@ -144,37 +142,6 @@ static bool parse_color(const char *str, float *out) {
 	return true;
 }
 
-static void set_scheme(
-        oxwc_bar_scheme *s,
-        const char *fg,
-        const char *bg,
-        const char *ul
-    ) {
-	set_string(&s->fg, fg);
-	set_string(&s->bg, bg);
-	set_string(&s->underline, ul);
-}
-
-static void free_scheme(oxwc_bar_scheme *s) {
-	free(s->fg);
-	free(s->bg);
-	free(s->underline);
-	memset(s, 0, sizeof(*s));
-}
-
-static void free_bar_block(oxwc_bar_block *b) {
-	free(b->type);
-	free(b->format);
-	free(b->arg);
-	free(b->charging);
-	free(b->discharging);
-	free(b->full);
-	free(b->battery_name);
-	free(b->click);
-	free(b->color);
-	memset(b, 0, sizeof(*b));
-}
-
 static void config_set_defaults(oxwc_config *config) {
 	memset(config, 0, sizeof(*config));
 	config->gap_inner = 5;
@@ -182,6 +149,8 @@ static void config_set_defaults(oxwc_config *config) {
 	config->smart_gaps = false;
 	config->gaps_enabled = true;
 	config->border_width = 2;
+	config->blur_strength = 1.0f;
+	config->blur_passes = 1;
 	parse_color("#929dcc", config->border_focused);
 	parse_color("#4d4d4d", config->border_unfocused);
 	config->repeat_rate = 35;
@@ -208,19 +177,6 @@ static void config_set_defaults(oxwc_config *config) {
 	config->warp_cursor = true;
 	config->warp_cursor_on_send = true;
 	config->focus_follows_mouse = true;
-
-	oxwc_bar_config *bar = &config->bar;
-	bar->font = strdup("monospace:style=Bold:size=10");
-	bar->height = 30;
-	set_scheme(&bar->scheme_normal, "#c0cbf5", "#1a1b26", "#1a1b26");
-	set_scheme(&bar->scheme_selected, "#1a1b26", "#7aa2f7", "#7aa2f7");
-	set_scheme(&bar->scheme_occupied, "#c0cbf5", "#414565", "#414565");
-	set_scheme(&bar->scheme_urgent, "#1a1b26", "#f7768e", "#f7768e");
-	oxwc_bar_block *b = &bar->blocks[bar->block_count++];
-	b->type = strdup("datetime");
-	b->format = strdup("{}");
-	b->arg = strdup("%a %b %d  %H:%M");
-	b->interval = 60;
 }
 
 static void config_free_strings(oxwc_config *config) {
@@ -252,14 +208,6 @@ static void config_free_strings(oxwc_config *config) {
 	free(config->xkb_options);
 	free(config->accel_profile);
 	free(config->cursor_theme);
-
-	oxwc_bar_config *bar = &config->bar;
-	free(bar->font);
-	free_scheme(&bar->scheme_normal);
-	free_scheme(&bar->scheme_selected);
-	free_scheme(&bar->scheme_occupied);
-	free_scheme(&bar->scheme_urgent);
-	for (int i = 0; i < bar->block_count; i++) free_bar_block(&bar->blocks[i]);
 	memset(config, 0, sizeof(*config));
 }
 
@@ -396,9 +344,7 @@ static int l_spawn(lua_State *L) {
 static int l_spawn_terminal(lua_State *L) { return action_simple(L, "spawn-terminal"); }
 static int l_quit(lua_State *L) { return action_simple(L, "quit"); }
 static int l_reload(lua_State *L) { return action_simple(L, "reload-config"); }
-static int l_toggle_bar(lua_State *L) { return action_simple(L, "toggle-bar"); }
 static int l_toggle_gaps(lua_State *L) { return action_simple(L, "toggle-gaps"); }
-static int l_show_keybinds(lua_State *L) { return action_simple(L, "show-keybinds"); }
 static int l_set_master_factor(lua_State *L) { return action_int(L, "adjust-master-factor", 5); }
 static int l_inc_num_master(lua_State *L) { return action_int(L, "inc-num-master", 1); }
 
@@ -595,6 +541,13 @@ static int l_border_set_width(lua_State *L) {
 	return 0;
 }
 
+static int l_border_set_radius(lua_State *L) {
+	lua_Integer radius = luaL_checkinteger(L, 1);
+	luaL_argcheck(L, radius >= 0 && radius <= 256, 1, "expected a radius between 0 and 256");
+	cfg(L)->corner_radius = (int)radius;
+	return 0;
+}
+
 static int l_border_set_focused_color(lua_State *L) {
 	const char *s = luaL_checkstring(L, 1);
 	if (!parse_color(s, cfg(L)->border_focused)) return luaL_error(L, "bad color '%s', expected #rrggbb", s);
@@ -631,6 +584,27 @@ static int l_gaps_set_smart(lua_State *L) {
 
 static int l_gaps_set_enabled(lua_State *L) {
 	cfg(L)->gaps_enabled = lua_toboolean(L, 1);
+	return 0;
+}
+
+static int l_blur_set_strength(lua_State *L) {
+	lua_Number strength = luaL_checknumber(L, 1);
+	luaL_argcheck(L, strength >= 0.0 && strength <= 2.0, 1, "expected a strength between 0 and 2");
+	cfg(L)->blur_strength = (float)strength;
+	return 0;
+}
+
+static int l_animations_set_duration(lua_State *L) {
+	lua_Integer duration = luaL_checkinteger(L, 1);
+	luaL_argcheck(L, duration >= 0 && duration <= 5000, 1, "expected a duration between 0 and 5000 ms");
+	cfg(L)->animation_duration_ms = (int)duration;
+	return 0;
+}
+
+static int l_blur_set_passes(lua_State *L) {
+	lua_Integer passes = luaL_checkinteger(L, 1);
+	luaL_argcheck(L, passes >= 1 && passes <= 3, 1, "expected a pass count between 1 and 3");
+	cfg(L)->blur_passes = (int)passes;
 	return 0;
 }
 
@@ -700,6 +674,7 @@ static int l_rule_add(lua_State *L) {
 	wr->fullscreen = opt_field_bool(L, 1, "fullscreen", false);
 	wr->focus = opt_field_bool(L, 1, "focus", false);
 	wr->block_screen_capture = opt_field_bool(L, 1, "block_screen_capture", false);
+	wr->blur = opt_field_bool(L, 1, "blur", false);
 	wr->tag = (int)opt_field_number(L, 1, "tag", 0);
 	wr->width = (float)opt_field_number(L, 1, "width", 0);
 	return 0;
@@ -855,114 +830,13 @@ static int l_output_set(lua_State *L) {
 	return 0;
 }
 
-static int l_bar_set_font(lua_State *L) {
-	set_string(&cfg(L)->bar.font, luaL_checkstring(L, 1));
-	return 0;
-}
-
-static int l_bar_set_position(lua_State *L) {
-	const char *pos = luaL_checkstring(L, 1);
-	if (strcasecmp(pos, "top") != 0 && strcasecmp(pos, "bottom") != 0)
-		return luaL_error(L, "bar position must be 'top' or 'bottom'");
-	cfg(L)->bar.position_bottom = strcasecmp(pos, "bottom") == 0;
-	return 0;
-}
-
-static int l_bar_set_height(lua_State *L) {
-	cfg(L)->bar.height = (int)luaL_checkinteger(L, 1);
-	return 0;
-}
-
-static int l_bar_set_hide_vacant_tags(lua_State *L) {
-	cfg(L)->bar.hide_vacant_tags = lua_toboolean(L, 1);
-	return 0;
-}
-
-static int bar_scheme(lua_State *L, oxwc_bar_scheme *scheme) {
-	const char *fg = luaL_checkstring(L, 1);
-	const char *bg = luaL_checkstring(L, 2);
-	const char *ul = luaL_optstring(L, 3, bg);
-	set_scheme(scheme, fg, bg, ul);
-	return 0;
-}
-
-static int l_bar_set_scheme_normal(lua_State *L) { return bar_scheme(L, &cfg(L)->bar.scheme_normal); }
-static int l_bar_set_scheme_selected(lua_State *L) { return bar_scheme(L, &cfg(L)->bar.scheme_selected); }
-static int l_bar_set_scheme_occupied(lua_State *L) { return bar_scheme(L, &cfg(L)->bar.scheme_occupied); }
-static int l_bar_set_scheme_urgent(lua_State *L) { return bar_scheme(L, &cfg(L)->bar.scheme_urgent); }
-
-static int l_bar_set_blocks(lua_State *L) {
-	luaL_checktype(L, 1, LUA_TTABLE);
-	oxwc_bar_config *bar = &cfg(L)->bar;
-	for (int i = 0; i < bar->block_count; i++) free_bar_block(&bar->blocks[i]);
-	bar->block_count = 0;
-
-	lua_Integer n = luaL_len(L, 1);
-	for (lua_Integer i = 1; i <= n && bar->block_count < OXWC_MAX_BAR_BLOCKS; i++) {
-		lua_geti(L, 1, i);
-		if (!lua_istable(L, -1)) return luaL_error(L, "block %d is not an oxwc.bar.block", (int)i);
-		const char *type = opt_field_string(L, -1, "__block");
-		if (!type) return luaL_error(L, "block %d is not an oxwc.bar.block", (int)i);
-
-		oxwc_bar_block *b = &bar->blocks[bar->block_count++];
-		memset(b, 0, sizeof(*b));
-		b->type = strdup(type);
-		const char *format = opt_field_string(L, -1, "format");
-		b->format = strdup(format ? format : "{}");
-		b->interval = (int)opt_field_number(L, -1, "interval", strcmp(type, "datetime") == 0 ? 60 : 5);
-		if (b->interval < 1) b->interval = 1;
-		b->underline = opt_field_bool(L, -1, "underline", false);
-		const char *s;
-		if ((s = opt_field_string(L, -1, "color"))) b->color = strdup(s);
-
-		const char *arg = NULL;
-		if (strcmp(type, "static") == 0) arg = opt_field_string(L, -1, "text");
-		else if (strcmp(type, "datetime") == 0) {
-			arg = opt_field_string(L, -1, "date_format");
-			if (!arg) arg = "%H:%M";
-		} else if (strcmp(type, "shell") == 0) arg = opt_field_string(L, -1, "command");
-		if (arg) b->arg = strdup(arg);
-
-		if ((s = opt_field_string(L, -1, "charging"))) b->charging = strdup(s);
-		if ((s = opt_field_string(L, -1, "discharging"))) b->discharging = strdup(s);
-		if ((s = opt_field_string(L, -1, "full"))) b->full = strdup(s);
-		if ((s = opt_field_string(L, -1, "battery_name"))) b->battery_name = strdup(s);
-
-		lua_getfield(L, -1, "click");
-		if (lua_isstring(L, -1)) b->click = strdup(lua_tostring(L, -1));
-		else if (lua_istable(L, -1) && (s = opt_field_string(L, -1, "command"))) b->click = strdup(s);
-		lua_pop(L, 1);
-
-		lua_pop(L, 1);
-	}
-	return 0;
-}
-
-static int bar_block(lua_State *L, const char *type) {
-	if (lua_isnoneornil(L, 1)) lua_newtable(L);
-	else luaL_checktype(L, 1, LUA_TTABLE);
-	lua_pushvalue(L, 1);
-	lua_pushstring(L, type);
-	lua_setfield(L, -2, "__block");
-	return 1;
-}
-
-static int l_bar_block_static(lua_State *L) { return bar_block(L, "static"); }
-static int l_bar_block_datetime(lua_State *L) { return bar_block(L, "datetime"); }
-static int l_bar_block_ram(lua_State *L) { return bar_block(L, "ram"); }
-static int l_bar_block_battery(lua_State *L) { return bar_block(L, "battery"); }
-static int l_bar_block_cpu_temp(lua_State *L) { return bar_block(L, "cpu_temp"); }
-static int l_bar_block_shell(lua_State *L) { return bar_block(L, "shell"); }
-
 static const luaL_Reg oxwc_funcs[] = {
 	{"spawn", l_spawn},
 	{"spawn_terminal", l_spawn_terminal},
 	{"quit", l_quit},
 	{"reload", l_reload},
 	{"restart", l_reload},
-	{"toggle_bar", l_toggle_bar},
 	{"toggle_gaps", l_toggle_gaps},
-	{"show_keybinds", l_show_keybinds},
 	{"set_master_factor", l_set_master_factor},
 	{"inc_num_master", l_inc_num_master},
 	{"set_terminal", l_set_terminal},
@@ -1034,6 +908,7 @@ static const luaL_Reg output_funcs[] = {
 
 static const luaL_Reg border_funcs[] = {
 	{"set_width", l_border_set_width},
+	{"set_radius", l_border_set_radius},
 	{"set_focused_color", l_border_set_focused_color},
 	{"set_unfocused_color", l_border_set_unfocused_color},
 	{NULL, NULL},
@@ -1045,6 +920,17 @@ static const luaL_Reg gaps_funcs[] = {
 	{"set_outer", l_gaps_set_outer},
 	{"set_smart", l_gaps_set_smart},
 	{"set_enabled", l_gaps_set_enabled},
+	{NULL, NULL},
+};
+
+static const luaL_Reg blur_funcs[] = {
+	{"set_strength", l_blur_set_strength},
+	{"set_passes", l_blur_set_passes},
+	{NULL, NULL},
+};
+
+static const luaL_Reg animation_funcs[] = {
+	{"set_duration", l_animations_set_duration},
 	{NULL, NULL},
 };
 
@@ -1078,29 +964,6 @@ static const luaL_Reg scroll_funcs[] = {
 	{NULL, NULL},
 };
 
-static const luaL_Reg bar_funcs[] = {
-	{"set_font", l_bar_set_font},
-	{"set_position", l_bar_set_position},
-	{"set_height", l_bar_set_height},
-	{"set_hide_vacant_tags", l_bar_set_hide_vacant_tags},
-	{"set_scheme_normal", l_bar_set_scheme_normal},
-	{"set_scheme_selected", l_bar_set_scheme_selected},
-	{"set_scheme_occupied", l_bar_set_scheme_occupied},
-	{"set_scheme_urgent", l_bar_set_scheme_urgent},
-	{"set_blocks", l_bar_set_blocks},
-	{NULL, NULL},
-};
-
-static const luaL_Reg bar_block_funcs[] = {
-	{"static", l_bar_block_static},
-	{"datetime", l_bar_block_datetime},
-	{"ram", l_bar_block_ram},
-	{"battery", l_bar_block_battery},
-	{"cpu_temp", l_bar_block_cpu_temp},
-	{"shell", l_bar_block_shell},
-	{NULL, NULL},
-};
-
 static void register_module(lua_State *L, const char *name, const luaL_Reg *funcs) {
 	lua_newtable(L);
 	luaL_setfuncs(L, funcs, 0);
@@ -1116,13 +979,12 @@ static void register_api(lua_State *L) {
 	register_module(L, "output", output_funcs);
 	register_module(L, "border", border_funcs);
 	register_module(L, "gaps", gaps_funcs);
+	register_module(L, "blur", blur_funcs);
+	register_module(L, "animations", animation_funcs);
 	register_module(L, "input", input_funcs);
 	register_module(L, "rule", rule_funcs);
 	register_module(L, "key", key_funcs);
 	register_module(L, "scroll", scroll_funcs);
-	luaL_newlib(L, bar_funcs);
-	register_module(L, "block", bar_block_funcs);
-	lua_setfield(L, -2, "bar");
 	lua_setglobal(L, "oxwc");
 }
 

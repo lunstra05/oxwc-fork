@@ -21,7 +21,6 @@ add_project_arguments(
 wayland_scanner = find_program('wayland-scanner')
 
 wayland_server = dependency('wayland-server')
-wayland_client = dependency('wayland-client')
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
 gbm = dependency('gbm')
@@ -33,8 +32,6 @@ libseat = dependency('libseat')
 xcb = dependency('xcb')
 xcb_composite = dependency('xcb-composite')
 xcursor = dependency('xcursor')
-cairo = dependency('cairo')
-pangocairo = dependency('pangocairo')
 libm = cc.find_library('m', required: false)
 
 server_protocols = [
@@ -50,6 +47,7 @@ server_protocols = [
   'wlr-data-control-unstable-v1',
   'linux-dmabuf-unstable-v1',
   'viewporter',
+  'presentation-time',
   'ext-session-lock-v1',
   'ext-idle-notify-v1',
   'idle-inhibit-unstable-v1',
@@ -59,15 +57,6 @@ server_protocols = [
   'pointer-constraints-unstable-v1',
   'fractional-scale-v1',
   'wlr-foreign-toplevel-management-unstable-v1',
-]
-
-client_protocols = [
-  'viewporter',
-  'fractional-scale-v1',
-  'wlr-layer-shell-unstable-v1',
-  'ext-workspace-v1',
-  'wlr-foreign-toplevel-management-unstable-v1',
-  'xdg-shell',
 ]
 
 server_proto_src = []
@@ -83,23 +72,6 @@ foreach p : server_protocols
     p + '-private-code',
     input: xml,
     output: p + '-protocol.c',
-    command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
-  )
-endforeach
-
-client_proto_src = []
-foreach p : client_protocols
-  xml = files('lib/owl/protocols' / p + '.xml')
-  client_proto_src += custom_target(
-    p + '-client-header',
-    input: xml,
-    output: p + '-client-protocol.h',
-    command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
-  )
-  client_proto_src += custom_target(
-    p + '-client-code',
-    input: xml,
-    output: p + '-client-protocol.c',
     command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
   )
 endforeach
@@ -153,6 +125,7 @@ owl = static_library(
   files(
     'lib/owl/src/owl.c',
     'lib/owl/src/render.c',
+    'lib/owl/src/presentation.c',
     'lib/owl/src/input.c',
     'lib/owl/src/session.c',
     'lib/owl/src/idle.c',
@@ -187,19 +160,23 @@ executable(
 )
 
 executable(
-  'oxwc-bar',
-  files(
-    'bar/bar.c',
-    'bar/config.c',
-    'bar/blocks.c',
-  ),
-  client_proto_src,
-  dependencies: [wayland_client, cairo, pangocairo, libm],
-  install: true,
-)
-
-executable(
   'oxwc-msg',
   files('src/msg.c'),
   install: true,
 )
+
+wayland_client = dependency('wayland-client', required: false)
+if wayland_client.found()
+  presentation_client_header = custom_target(
+    'presentation-time-client-header',
+    input: 'lib/owl/protocols/presentation-time.xml',
+    output: 'presentation-time-client-protocol.h',
+    command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+  )
+  test('presentation', executable(
+    'test-presentation',
+    'tests/presentation.c',
+    presentation_client_header,
+    dependencies: [owl_dep, wayland_server, wayland_client, xkbcommon, libdrm],
+  ))
+endif

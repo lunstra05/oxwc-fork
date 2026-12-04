@@ -10,9 +10,6 @@
 ---@class oxwc.Action
 ---@field __action string
 
----@class oxwc.Block
----@field __block string
-
 ---@class oxwc
 oxwc = {}
 
@@ -37,17 +34,9 @@ function oxwc.reload() end
 ---@return oxwc.Action
 function oxwc.restart() end
 
----Show or hide the bar
----@return oxwc.Action
-function oxwc.toggle_bar() end
-
 ---Turn gaps off and on
 ---@return oxwc.Action
 function oxwc.toggle_gaps() end
-
----Show the keybind overlay
----@return oxwc.Action
-function oxwc.show_keybinds() end
 
 ---Grow or shrink the master area (tiling) or the focused column (scrolling)
 ---@param delta integer Percentage points, negative shrinks
@@ -80,7 +69,7 @@ function oxwc.set_layout(name) end
 ---@param name "scrolling"|"tiling"
 function oxwc.set_tag_layout(tag, name) end
 
----Set the symbol the bar shows for a layout
+---Set the layout symbol reported over IPC
 ---@param name "scrolling"|"tiling"
 ---@param symbol string
 function oxwc.set_layout_symbol(name, symbol) end
@@ -268,6 +257,10 @@ oxwc.border = {}
 ---@param width integer Pixels
 function oxwc.border.set_width(width) end
 
+---Set the corner radius in logical pixels. Defaults to 0 for square corners.
+---@param radius integer From 0 through 256
+function oxwc.border.set_radius(radius) end
+
 ---@param color string "#rrggbb"
 function oxwc.border.set_focused_color(color) end
 
@@ -298,6 +291,24 @@ function oxwc.gaps.set_smart(enabled) end
 ---@param enabled boolean
 function oxwc.gaps.set_enabled(enabled) end
 
+---@class oxwc.animations
+oxwc.animations = {}
+
+---Set the window animation duration in milliseconds. Defaults to 0 (disabled).
+---@param duration integer
+function oxwc.animations.set_duration(duration) end
+
+---@class oxwc.blur
+oxwc.blur = {}
+
+---Set the spread of wallpaper blur. Defaults to 1.0. Zero disables blur.
+---@param strength number From 0 through 2
+function oxwc.blur.set_strength(strength) end
+
+---Set the number of horizontal and vertical pass pairs. Defaults to 1.
+---@param passes integer From 1 through 3
+function oxwc.blur.set_passes(passes) end
+
 ---@class oxwc.input
 oxwc.input = {}
 
@@ -317,7 +328,7 @@ function oxwc.input.mouse(options) end
 oxwc.rule = {}
 
 ---Add a window rule. `class` and `instance` are aliases of `app_id` for oxwm configs
----@param rule {app_id: string?, class: string?, title: string?, floating: boolean?, fullscreen: boolean?, focus: boolean?, tag: integer?, width: number?, block_screen_capture: boolean?}
+---@param rule {app_id: string?, class: string?, title: string?, floating: boolean?, fullscreen: boolean?, focus: boolean?, tag: integer?, width: number?, block_screen_capture: boolean?, blur: boolean?}
 function oxwc.rule.add(rule) end
 
 ---@class oxwc.key
@@ -370,88 +381,3 @@ function oxwc.scroll.set_indicator(enabled) end
 ---Accepted for oxwm compatibility, no effect yet
 ---@param width integer
 function oxwc.scroll.set_indicator_width(width) end
-
----@class oxwc.bar
-oxwc.bar = {}
-
----Bar font as a fontconfig pattern, for example "monospace:style=Bold:size=10"
----@param font string
-function oxwc.bar.set_font(font) end
-
----@param position "top"|"bottom"
-function oxwc.bar.set_position(position) end
-
----@param height integer Pixels
-function oxwc.bar.set_height(height) end
-
----Hide tags that have no windows and are not selected
----@param enabled boolean
-function oxwc.bar.set_hide_vacant_tags(enabled) end
-
----Colors of tags without windows
----@param fg string "#rrggbb"
----@param bg string "#rrggbb"
----@param underline string? "#rrggbb", defaults to bg
-function oxwc.bar.set_scheme_normal(fg, bg, underline) end
-
----Colors of the selected tag
----@param fg string
----@param bg string
----@param underline string?
-function oxwc.bar.set_scheme_selected(fg, bg, underline) end
-
----Colors of tags with windows
----@param fg string
----@param bg string
----@param underline string?
-function oxwc.bar.set_scheme_occupied(fg, bg, underline) end
-
----Colors of tags with urgent windows
----@param fg string
----@param bg string
----@param underline string?
-function oxwc.bar.set_scheme_urgent(fg, bg, underline) end
-
----Blocks shown on the right of the bar, in order
----@param blocks oxwc.Block[]
-function oxwc.bar.set_blocks(blocks) end
-
----@class oxwc.bar.block
-oxwc.bar.block = {}
-
----@class oxwc.BlockOptions
----@field format string? Text with {} replaced by the value
----@field interval integer? Seconds between updates
----@field color string? "#rrggbb"
----@field underline boolean?
----@field click string|{command: string}|nil Command run on click
-
----Fixed text
----@param options oxwc.BlockOptions|{text: string}
----@return oxwc.Block
-function oxwc.bar.block.static(options) end
-
----Date and time through strftime
----@param options oxwc.BlockOptions|{date_format: string}
----@return oxwc.Block
-function oxwc.bar.block.datetime(options) end
-
----Memory use, format may use {used} and {total}
----@param options oxwc.BlockOptions?
----@return oxwc.Block
-function oxwc.bar.block.ram(options) end
-
----Battery level. `charging`, `discharging` and `full` are the format for that state and `{}` is the percentage; `format` is used when a state has none
----@param options oxwc.BlockOptions|{charging: string?, discharging: string?, full: string?, battery_name: string?}
----@return oxwc.Block
-function oxwc.bar.block.battery(options) end
-
----CPU temperature
----@param options oxwc.BlockOptions?
----@return oxwc.Block
-function oxwc.bar.block.cpu_temp(options) end
-
----Output of a shell command
----@param options oxwc.BlockOptions|{command: string}
----@return oxwc.Block
-function oxwc.bar.block.shell(options) end

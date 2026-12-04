@@ -239,6 +239,7 @@ static void xwindow_remove_owl_window(owl_xwayland *xwayland, owl_xwindow *xwind
 
 	owl_display *display = xwayland->display;
 	xwindow->window = NULL;
+	owl_render_animate_close(window);
 	owl_window_end_resize_wait(window);
 
 	if (window->mapped) {
@@ -313,6 +314,25 @@ static void xwindow_update_class(owl_xwayland *xwayland, owl_xwindow *xwindow) {
 	xwindow->window->app_id = strdup(wm_class);
 	free(wm_class);
 	owl_foreign_toplevel_update_app_id(xwayland->display, xwindow->window);
+	owl_invoke_window_callback(xwayland->display, OWL_WINDOW_EVENT_APP_ID_CHANGE, xwindow->window);
+}
+
+static void xwindow_update_urgency(owl_xwayland *xwayland, owl_xwindow *xwindow) {
+	enum { WM_HINTS_URGENCY = 1u << 8 };
+	owl_window *window = xwindow->window;
+	if (window->override_redirect) return;
+	xcb_get_property_cookie_t cookie = xcb_get_property(xwayland->xcb, 0, xwindow->id,
+		XCB_ATOM_WM_HINTS, XCB_ATOM_WM_HINTS, 0, 1);
+	xcb_get_property_reply_t *reply = xcb_get_property_reply(xwayland->xcb, cookie, NULL);
+	bool urgent = false;
+	if (reply && reply->format == 32 && xcb_get_property_value_length(reply) >= 4) {
+		const uint32_t *flags = xcb_get_property_value(reply);
+		urgent = (*flags & WM_HINTS_URGENCY) && !window->focused;
+	}
+	free(reply);
+	if (window->urgent == urgent) return;
+	window->urgent = urgent;
+	owl_invoke_window_callback(xwayland->display, OWL_WINDOW_EVENT_URGENCY_CHANGE, window);
 }
 
 static bool xwindow_supports_protocol(
@@ -395,6 +415,7 @@ static void xwindow_pair(owl_xwayland *xwayland, owl_xwindow *xwindow, owl_surfa
 
 	xwindow_update_title(xwayland, xwindow);
 	xwindow_update_class(xwayland, xwindow);
+	xwindow_update_urgency(xwayland, xwindow);
 	xwindow_try_map(xwayland, xwindow);
 }
 
@@ -861,6 +882,8 @@ static void handle_property_notify(owl_xwayland *xwayland, xcb_property_notify_e
 		xwindow_update_title(xwayland, xwindow);
 	} else if (event->atom == XCB_ATOM_WM_CLASS) {
 		xwindow_update_class(xwayland, xwindow);
+	} else if (event->atom == XCB_ATOM_WM_HINTS) {
+		xwindow_update_urgency(xwayland, xwindow);
 	}
 }
 

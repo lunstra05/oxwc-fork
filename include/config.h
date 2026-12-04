@@ -15,7 +15,6 @@ typedef struct lua_State lua_State;
 #define OXWC_MAX_TAGS 12
 #define OXWC_MAX_AUTOSTART 32
 #define OXWC_MAX_CHORD 4
-#define OXWC_MAX_BAR_BLOCKS 16
 
 typedef enum {
 	ACTION_NONE,
@@ -47,8 +46,6 @@ typedef enum {
 	ACTION_VIEW_PREV_TAG,
 	ACTION_VIEW_NEXT_NONEMPTY,
 	ACTION_VIEW_PREV_NONEMPTY,
-	ACTION_TOGGLE_BAR,
-	ACTION_SHOW_KEYBINDS,
 	ACTION_OUTPUT_POWER,
 	ACTION_LUA,
 	ACTION_COUNT,
@@ -95,6 +92,7 @@ typedef struct {
 	char *app_id;
 	char *title;
 	bool block_screen_capture;
+	bool blur;
 	bool floating;
 	bool fullscreen;
 	bool focus;
@@ -128,46 +126,17 @@ typedef struct {
 } oxwc_output_config;
 
 typedef struct {
-	char *fg;
-	char *bg;
-	char *underline;
-} oxwc_bar_scheme;
-
-typedef struct {
-	char *type;
-	char *format;
-	char *arg;
-	char *charging;
-	char *discharging;
-	char *full;
-	char *battery_name;
-	char *click;
-	char *color;
-	int interval;
-	bool underline;
-} oxwc_bar_block;
-
-typedef struct {
-	char *font;
-	bool position_bottom;
-	int height;
-	bool hide_vacant_tags;
-	oxwc_bar_scheme scheme_normal;
-	oxwc_bar_scheme scheme_selected;
-	oxwc_bar_scheme scheme_occupied;
-	oxwc_bar_scheme scheme_urgent;
-	oxwc_bar_block blocks[OXWC_MAX_BAR_BLOCKS];
-	int block_count;
-} oxwc_bar_config;
-
-typedef struct {
 	int gap_inner;
 	int gap_outer;
 	bool smart_gaps;
 	bool gaps_enabled;
 	int border_width;
+	int corner_radius;
+	int animation_duration_ms;
 	float border_focused[4];
 	float border_unfocused[4];
+	float blur_strength;
+	int blur_passes;
 	int repeat_rate;
 	int repeat_delay;
 	uint32_t modkey;
@@ -212,8 +181,6 @@ typedef struct {
 
 	oxwc_output_config output_configs[OXWC_MAX_OUTPUT_CONFIGS];
 	int output_config_count;
-
-	oxwc_bar_config bar;
 } oxwc_config;
 
 bool config_init(oxwc_server *server, const char *path);

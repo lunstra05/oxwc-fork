@@ -39,6 +39,8 @@
 #include "ext-session-lock-v1-protocol.h"
 #include <drm_fourcc.h>
 
+#define OWL_LAYOUT_DEADLINE_MS 150
+
 static FILE *debug_log = NULL;
 static owl_window *find_window_for_surface(owl_display *display, owl_surface *surface);
 static owl_output *output_from_wl_output(owl_display *display, struct wl_resource *output_resource);
@@ -70,7 +72,7 @@ void owl_set_window_callback(
         owl_window_callback callback,
         void *data
     ) {
-	if (!display || type < 0 || type > OWL_WINDOW_EVENT_REQUEST_RESIZE) return;
+	if (!display || type < 0 || type > OWL_WINDOW_EVENT_URGENCY_CHANGE) return;
 
 	int count = display->window_callback_count[type];
 	if (count >= OWL_MAX_CALLBACKS) return;
@@ -102,7 +104,7 @@ void owl_set_output_callback(
         owl_output_callback callback,
         void *data
     ) {
-	if (!display || type < 0 || type > OWL_OUTPUT_EVENT_MODE_CHANGE) return;
+	if (!display || type < 0 || type > OWL_OUTPUT_EVENT_CHANGED) return;
 
 	int count = display->output_callback_count[type];
 	if (count >= OWL_MAX_CALLBACKS) return;
@@ -118,7 +120,7 @@ void owl_set_layer_surface_callback(
         owl_layer_surface_callback callback,
         void *data
     ) {
-	if (!display || type < 0 || type > OWL_LAYER_SURFACE_EVENT_UNMAP) return;
+	if (!display || type < 0 || type > OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE) return;
 
 	int count = display->layer_surface_callback_count[type];
 	if (count >= OWL_MAX_CALLBACKS) return;
@@ -161,7 +163,7 @@ void owl_set_gesture_callback(
 }
 
 void owl_invoke_window_callback(owl_display *display, owl_window_event type, owl_window *window) {
-	if (!display || type < 0 || type > OWL_WINDOW_EVENT_REQUEST_RESIZE) return;
+	if (!display || type < 0 || type > OWL_WINDOW_EVENT_URGENCY_CHANGE) return;
 
 	int count = display->window_callback_count[type];
 	for (int i = 0; i < count; i++) {
@@ -187,7 +189,7 @@ bool owl_invoke_input_callback(owl_display *display, owl_input_event type, owl_i
 }
 
 void owl_invoke_output_callback(owl_display *display, owl_output_event type, owl_output *output) {
-	if (!display || type < 0 || type > OWL_OUTPUT_EVENT_MODE_CHANGE) return;
+	if (!display || type < 0 || type > OWL_OUTPUT_EVENT_CHANGED) return;
 
 	int count = display->output_callback_count[type];
 	for (int i = 0; i < count; i++) {
@@ -203,7 +205,7 @@ void owl_invoke_layer_surface_callback(
         owl_layer_surface_event type,
         owl_layer_surface *surface
     ) {
-	if (!display || type < 0 || type > OWL_LAYER_SURFACE_EVENT_UNMAP) return;
+	if (!display || type < 0 || type > OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE) return;
 
 	int count = display->layer_surface_callback_count[type];
 	for (int i = 0; i < count; i++) {
@@ -311,12 +313,12 @@ static void shm_pool_create_buffer(
 		return;
 	}
 
-	if (offset < 0 || width <= 0 || height <= 0 || stride < width * 4) {
+	if (offset < 0 || width <= 0 || height <= 0 || stride < (int64_t)width * 4) {
 		wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_STRIDE, "invalid buffer parameters");
 		return;
 	}
 
-	if (offset + stride * height > pool->size) {
+	if (offset + (int64_t)stride * height > pool->size) {
 		wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_STRIDE, "buffer extends past pool");
 		return;
 	}
@@ -461,6 +463,7 @@ static void shm_bind(
 static void surface_state_init(owl_surface_state *state) {
 	memset(state, 0, sizeof(owl_surface_state));
 	wl_list_init(&state->frame_callbacks);
+	wl_list_init(&state->presentation_feedback);
 }
 
 static void surface_state_cleanup(owl_surface_state *state) {
@@ -476,6 +479,21 @@ static owl_layer_surface *find_layer_surface_for_surface(
         owl_display *display,
         owl_surface *surface
     );
+static void schedule_frame_callbacks(owl_display *display);
+static bool request_surface_frame(owl_surface *surface);
+static bool request_surface_frame_for_update(owl_surface *surface, bool visual_change);
+static void track_resize_output(owl_window *window);
+static void layer_surface_commit(owl_layer_surface *layer, bool null_buffer);
+
+static bool serial_at_least(uint32_t serial, uint32_t reference) {
+	return (uint32_t)(serial - reference) < (UINT32_C(1) << 31);
+}
+
+static bool resize_geometry_matches(owl_window *window) {
+	int width, height;
+	return owl_window_get_rendered_size(window, &width, &height) &&
+	       width == window->width && height == window->height;
+}
 
 typedef struct owl_region {
 	struct wl_list ops;
@@ -512,6 +530,11 @@ static void surface_destroy_handler(struct wl_resource *resource) {
 	if (!surface) return;
 
 	owl_display *display = surface->display;
+	owl_presentation_surface_clear(surface);
+	owl_window *window = find_window_for_surface(display, surface);
+	if (window) owl_render_animate_close(window);
+	if (surface->has_content || !wl_list_empty(&surface->children) ||
+	    display->cursor_surface == surface) request_surface_frame(surface);
 	if (surface->subsurface_resource) wl_resource_set_user_data(surface->subsurface_resource, NULL);
 
 	owl_xwayland_surface_destroyed(display, surface);
@@ -529,7 +552,7 @@ static void surface_destroy_handler(struct wl_resource *resource) {
 		child->parent = NULL;
 	}
 
-	owl_window *window = find_window_for_surface(display, surface);
+	window = find_window_for_surface(display, surface);
 	if (window) {
 		window->surface = NULL;
 		if (window->xdg_surface_resource)
@@ -623,13 +646,10 @@ static void surface_damage(
         int32_t height
     ) {
 	owl_surface *surface = wl_resource_get_user_data(resource);
-	if (!surface) return;
-
-	surface->pending.damage_x = x;
-	surface->pending.damage_y = y;
-	surface->pending.damage_width = width;
-	surface->pending.damage_height = height;
+	if (!surface || width <= 0 || height <= 0) return;
 	surface->pending.has_damage = true;
+	/* Surface coordinates can depend on scale, viewport, and transform. */
+	surface->pending.full_damage = true;
 }
 
 static void surface_frame(
@@ -762,8 +782,39 @@ static owl_layer_surface *find_layer_surface_for_surface(
 static void surface_commit(struct wl_client *client, struct wl_resource *resource) {
 	owl_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
+	owl_display *display = surface->display;
+	owl_window *window = find_window_for_surface(display, surface);
+	owl_viewport_state *current = &surface->current.viewport;
+	owl_viewport_state *pending = &surface->pending.viewport;
+	bool viewport_changed = current->has_src != pending->has_src ||
+		current->has_dst != pending->has_dst ||
+		(pending->has_src && (current->src_x != pending->src_x ||
+		 current->src_y != pending->src_y || current->src_width != pending->src_width ||
+		 current->src_height != pending->src_height)) ||
+		(pending->has_dst && (current->dst_width != pending->dst_width ||
+		 current->dst_height != pending->dst_height));
+	bool sampling_changed = viewport_changed || surface->current.buffer_scale != surface->pending.buffer_scale;
+	bool geometry_changed = sampling_changed;
+	if (window && window->pending_geometry.set) {
+		geometry_changed |= window->geometry_x != window->pending_geometry.x ||
+			window->geometry_y != window->pending_geometry.y ||
+			window->geometry_width != window->pending_geometry.width ||
+			window->geometry_height != window->pending_geometry.height;
+		window->geometry_x = window->pending_geometry.x;
+		window->geometry_y = window->pending_geometry.y;
+		window->geometry_width = window->pending_geometry.width;
+		window->geometry_height = window->pending_geometry.height;
+		window->pending_geometry.set = false;
+	}
+	bool visual_change = surface->pending.buffer_attached || surface->pending.has_damage || geometry_changed;
+	bool has_new_callbacks = !wl_list_empty(&surface->pending.frame_callbacks);
+	bool null_buffer = surface->pending.buffer_attached && !surface->pending.buffer;
+	bool subsurface_unmapped = null_buffer && surface->parent && surface->has_content;
 
+	surface->current.full_damage = surface->pending.full_damage || sampling_changed;
 	if (surface->pending.buffer_attached) {
+		if (surface->current.buffer_x != surface->pending.buffer_x ||
+		    surface->current.buffer_y != surface->pending.buffer_y) surface->current.full_damage = true;
 		surface->current.buffer = surface->pending.buffer;
 		surface->current.buffer_type = surface->pending.buffer_type;
 		surface->current.buffer_x = surface->pending.buffer_x;
@@ -771,24 +822,46 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 		surface->pending.buffer_attached = false;
 	}
 
-	if (surface->pending.has_damage) {
-		surface->current.damage_x = surface->pending.damage_x;
-		surface->current.damage_y = surface->pending.damage_y;
-		surface->current.damage_width = surface->pending.damage_width;
-		surface->current.damage_height = surface->pending.damage_height;
-		surface->current.has_damage = true;
-		surface->pending.has_damage = false;
-	}
+	surface->current.has_damage = surface->pending.has_damage;
+	surface->current.damage_left = surface->pending.damage_left;
+	surface->current.damage_top = surface->pending.damage_top;
+	surface->current.damage_right = surface->pending.damage_right;
+	surface->current.damage_bottom = surface->pending.damage_bottom;
+	surface->pending.has_damage = false;
+	surface->pending.full_damage = false;
 
 	surface->current.viewport = surface->pending.viewport;
 	surface->current.buffer_scale = surface->pending.buffer_scale;
+	if (subsurface_unmapped) {
+		surface->has_content = false;
+		surface->shm_texture_valid = false;
+		owl_surface_release_dmabuf(surface);
+	}
 
 	wl_list_insert_list(&surface->current.frame_callbacks, &surface->pending.frame_callbacks);
 	wl_list_init(&surface->pending.frame_callbacks);
 
 	owl_layer_surface *ls = find_layer_surface_for_surface(surface->display, surface);
-	if (ls) owl_layer_surface_send_initial_configure(ls);
+	if (ls) layer_surface_commit(ls, null_buffer);
+	if (window && window->configure_ack_pending) {
+		window->committed_serial = window->acked_serial;
+		window->configure_committed = true;
+		window->configure_ack_pending = false;
+	}
+	if (window && window->resize_preview && !window->resizing && !window->xwayland &&
+	    window->configure_committed && serial_at_least(window->committed_serial, window->pending_serial)) {
+		window->resize_preview = false;
+		visual_change = true;
+	}
 
+	bool current_resize_commit = window && window->resize_output && !window->xwayland &&
+		window->configure_committed && serial_at_least(window->committed_serial, window->resize_serial);
+	if (current_resize_commit && !surface->current.buffer && !null_buffer &&
+	    geometry_changed && resize_geometry_matches(window)) {
+		owl_window_end_resize_wait(window);
+	}
+
+	bool upload_ok = true;
 	if (surface->current.buffer) {
 		static int pixel_debug = -1;
 		if (pixel_debug == -1) pixel_debug = getenv("OWL_DEBUG_PIXELS") != NULL;
@@ -811,13 +884,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 		}
 
 		uint32_t texture = owl_render_upload_texture(surface->display, surface);
+		upload_ok = texture != 0;
 		surface->has_content = true;
 
-		owl_window *window = find_window_for_surface(surface->display, surface);
-		if (texture && window && window->resize_frame_timer) {
-			int width, height;
-			if (owl_window_get_rendered_size(window, &width, &height) &&
-			    width == window->width && height == window->height) {
+		if (texture && window && window->resize_output) {
+			if (current_resize_commit || (window->xwayland && resize_geometry_matches(window))) {
 				owl_window_end_resize_wait(window);
 			}
 		}
@@ -839,23 +910,85 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 			      window->geometry_width, window->geometry_height,
 			      window->x, window->y);
 			owl_window_map(window);
-		} else if (window && window->popup && !window->mapped) {
+		} else if (window && window->popup && !window->popup->dismissed && !window->mapped) {
 			window->mapped = true;
 			window->popup->mapped = true;
 		}
 
-		owl_layer_surface *layer_surface = find_layer_surface_for_surface(surface->display, surface);
-		if (layer_surface && !layer_surface->mapped) {
-			layer_surface->mapped = true;
-			owl_invoke_layer_surface_callback(surface->display, OWL_LAYER_SURFACE_EVENT_MAP, layer_surface);
-			if (layer_surface->keyboard_interactivity == OWL_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+		if (ls && !ls->mapped) {
+			ls->mapped = true;
+			owl_invoke_layer_surface_callback(surface->display, OWL_LAYER_SURFACE_EVENT_MAP, ls);
+			if (ls->keyboard_interactivity == OWL_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
 				owl_seat_set_keyboard_focus(surface->display, surface);
 			}
 		}
-
-		/* The display loop draws once after dispatching the pending client requests. */
-		if (!surface->display->running) owl_display_request_frame(surface->display);
 	}
+
+	bool feedback = owl_presentation_commit(surface, surface->has_content && surface->texture_id &&
+	                                         !null_buffer && upload_ok);
+	bool visual_update = (visual_change && surface->has_content) || subsurface_unmapped;
+	bool redraw = false;
+	if (visual_update || feedback) {
+		redraw = request_surface_frame_for_update(surface, visual_update);
+		if (!redraw && feedback) owl_presentation_surface_clear(surface);
+		if (visual_update && display->render_stats_timer) {
+			if (redraw) display->render_stats.surface_updates++;
+			else display->render_stats.skipped_updates++;
+		}
+	}
+	if (has_new_callbacks && (display->headless || !redraw)) {
+		schedule_frame_callbacks(display);
+	}
+}
+
+static bool request_output_frame(owl_output *output) {
+	if (!output || output->powered_off) return false;
+	owl_output_request_frame(output);
+	return true;
+}
+
+static bool request_surface_frame(owl_surface *surface) {
+	return request_surface_frame_for_update(surface, true);
+}
+
+static bool request_surface_frame_for_update(owl_surface *surface, bool visual_change) {
+	owl_display *display = surface->display;
+	if (surface == display->cursor_surface) {
+		owl_output *output = owl_output_at(display, (int)display->pointer_x, (int)display->pointer_y);
+		return request_output_frame(output);
+	}
+	while (surface->parent) surface = surface->parent;
+	for (int i = 0; i < display->lock_surface_count; i++) {
+		owl_session_lock_surface *lock = display->lock_surfaces[i];
+		if (lock->surface == surface) return request_output_frame(lock->output);
+	}
+	owl_layer_surface *layer = find_layer_surface_for_surface(display, surface);
+	if (layer) {
+		if (visual_change && layer->mapped && layer->output && layer->layer == OWL_LAYER_BACKGROUND)
+			layer->output->background_revision++;
+		return !display->locked && layer->mapped && request_output_frame(layer->output);
+	}
+	if (display->locked) return false;
+
+	owl_window *window = find_window_for_surface(display, surface);
+	if (window && window->popup) {
+		owl_popup *popup = window->popup;
+		if (popup->dismissed) return false;
+		while (popup->parent_popup) popup = popup->parent_popup;
+		if (popup->parent_layer) return popup->parent_layer->mapped &&
+		                               request_output_frame(popup->parent_layer->output);
+		owl_window *root = owl_popup_root_window(window->popup);
+		if (root) window = root;
+	}
+	if (window && window->hidden) return false;
+	if (window && window->output) return request_output_frame(window->output);
+
+	/* Floating or unmanaged surfaces can span outputs. */
+	bool redraw = false;
+	for (int i = 0; i < display->output_count; i++) {
+		if (request_output_frame(display->outputs[i])) redraw = true;
+	}
+	return redraw;
 }
 
 static void surface_set_buffer_transform(
@@ -863,6 +996,8 @@ static void surface_set_buffer_transform(
         struct wl_resource *resource,
         int32_t transform
     ) {
+	owl_surface *surface = wl_resource_get_user_data(resource);
+	if (surface) surface->pending.full_damage = true;
 }
 
 static void surface_set_buffer_scale(
@@ -887,7 +1022,17 @@ static void surface_damage_buffer(
         int32_t width,
         int32_t height
     ) {
-	surface_damage(client, resource, x, y, width, height);
+	owl_surface *surface = wl_resource_get_user_data(resource);
+	if (!surface || width <= 0 || height <= 0) return;
+	owl_surface_state *pending = &surface->pending;
+	if (pending->full_damage) return;
+	int64_t right = (int64_t)x + width;
+	int64_t bottom = (int64_t)y + height;
+	if (!pending->has_damage || x < pending->damage_left) pending->damage_left = x;
+	if (!pending->has_damage || y < pending->damage_top) pending->damage_top = y;
+	if (!pending->has_damage || right > pending->damage_right) pending->damage_right = right;
+	if (!pending->has_damage || bottom > pending->damage_bottom) pending->damage_bottom = bottom;
+	pending->has_damage = true;
 }
 
 static void surface_offset(
@@ -930,6 +1075,7 @@ static void compositor_create_surface(
 	surface_state_init(&surface->current);
 	wl_list_init(&surface->children);
 	wl_list_init(&surface->input_region);
+	wl_list_init(&surface->presentation_link);
 
 	uint32_t version = wl_resource_get_version(resource);
 	surface->resource = wl_resource_create(client, &wl_surface_interface, version, id);
@@ -1040,9 +1186,10 @@ static void subsurface_set_position(
         int32_t y
     ) {
 	owl_surface *surface = wl_resource_get_user_data(resource);
-	if (!surface) return;
+	if (!surface || (surface->sub_x == x && surface->sub_y == y)) return;
 	surface->sub_x = x;
 	surface->sub_y = y;
+	if (surface->has_content || !wl_list_empty(&surface->children)) request_surface_frame(surface);
 }
 static void subsurface_place_above(
         struct wl_client *client,
@@ -1066,6 +1213,7 @@ static void subsurface_destroy_handler(struct wl_resource *resource) {
 	if (!surface) return;
 	surface->subsurface_resource = NULL;
 	if (surface->parent) {
+		if (surface->has_content || !wl_list_empty(&surface->children)) request_surface_frame(surface);
 		wl_list_remove(&surface->child_link);
 		surface->parent = NULL;
 	}
@@ -1105,6 +1253,7 @@ static void subcompositor_get_subsurface(
 	if (surface && parent && !surface->parent) {
 		surface->parent = parent;
 		wl_list_insert(&parent->children, &surface->child_link);
+		if (surface->has_content || !wl_list_empty(&surface->children)) request_surface_frame(surface);
 	}
 
 	wl_resource_set_implementation(subsurface_resource, &subsurface_interface,
@@ -1712,6 +1861,10 @@ owl_surface *owl_surface_from_resource(struct wl_resource *resource) {
 }
 
 void owl_surface_send_frame_done(owl_display *display, uint32_t time) {
+	if (display->frame_callback_pending) {
+		display->frame_callback_pending = false;
+		wl_event_source_timer_update(display->frame_callback_timer, 0);
+	}
 	owl_surface *surface;
 	wl_list_for_each(surface, &display->surfaces, link) {
 		owl_frame_callback *callback, *tmp;
@@ -1766,6 +1919,10 @@ void owl_window_focus(owl_window *window) {
 	}
 
 	window->focused = true;
+	if (window->urgent) {
+		window->urgent = false;
+		owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_URGENCY_CHANGE, window);
+	}
 	owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_FOCUS, window);
 	owl_xdg_toplevel_send_configure(window, window->width, window->height);
 	owl_foreign_toplevel_update_state(window->display, window);
@@ -1785,53 +1942,45 @@ void owl_window_raise(owl_window *window) {
 	wl_list_insert(&window->display->windows, &window->link);
 }
 
-void owl_layer_surface_get_origin(owl_layer_surface *ls, int *x, int *y) {
-	*x = 0;
-	*y = 0;
-	if (!ls) return;
+static int layer_axis_position(int extent, int size, bool start, bool end,
+                              int start_margin, int end_margin) {
+	if (start && !end) return start_margin;
+	if (end && !start) return extent - size - end_margin;
+	if (start && end) {
+		return start_margin + (extent - size - start_margin - end_margin) / 2;
+	}
+	return (extent - size) / 2;
+}
 
-	owl_display *display = ls->display;
+void owl_layer_surface_get_box(owl_layer_surface *ls, int *x, int *y, int *width, int *height) {
+	*x = *y = *width = *height = 0;
 	owl_output *output = ls->output;
-	if (!output && display && display->output_count > 0) output = display->outputs[0];
+	if (!output && ls->display->output_count > 0) output = ls->display->outputs[0];
 	if (!output) return;
 
-	int surf_w = ls->configured_width;
-	int surf_h = ls->configured_height;
+	*width = ls->configured_width;
+	*height = ls->configured_height;
 	if (ls->surface && ls->surface->has_content) {
-		owl_surface_get_size(ls->surface, &surf_w, &surf_h);
+		owl_surface_get_size(ls->surface, width, height);
 	}
 
-	uint32_t both_horiz = OWL_ANCHOR_LEFT | OWL_ANCHOR_RIGHT;
-	uint32_t both_vert = OWL_ANCHOR_TOP | OWL_ANCHOR_BOTTOM;
-
-	if ((ls->anchor & both_horiz) == both_horiz) {
-		*x = (output->width - surf_w) / 2;
-	} else if (ls->anchor & OWL_ANCHOR_LEFT) {
-		*x = ls->margin_left;
-	} else if (ls->anchor & OWL_ANCHOR_RIGHT) {
-		*x = output->width - surf_w - ls->margin_right;
-	} else {
-		*x = (output->width - surf_w) / 2;
-	}
-
-	if ((ls->anchor & both_vert) == both_vert) {
-		*y = (output->height - surf_h) / 2;
-	} else if (ls->anchor & OWL_ANCHOR_TOP) {
-		*y = ls->margin_top;
-	} else if (ls->anchor & OWL_ANCHOR_BOTTOM) {
-		*y = output->height - surf_h - ls->margin_bottom;
-	} else {
-		*y = (output->height - surf_h) / 2;
-	}
-
-	*x += output->x;
-	*y += output->y;
+	*x = output->x + layer_axis_position(output->width, *width,
+		ls->anchor & OWL_ANCHOR_LEFT, ls->anchor & OWL_ANCHOR_RIGHT,
+		ls->margin_left, ls->margin_right);
+	*y = output->y + layer_axis_position(output->height, *height,
+		ls->anchor & OWL_ANCHOR_TOP, ls->anchor & OWL_ANCHOR_BOTTOM,
+		ls->margin_top, ls->margin_bottom);
 }
 
 void owl_window_move(owl_window *window, int new_x, int new_y) {
 	if (!window) return;
+	if (window->x != new_x || window->y != new_y) {
+		window->resize_preview = false;
+		window->animation.active = false;
+	}
 	window->x = new_x;
 	window->y = new_y;
+	if (window->resize_output) track_resize_output(window);
 	if (window->xwayland) {
 		owl_xwayland_window_configure(window, new_x, new_y, window->width, window->height);
 	}
@@ -1839,6 +1988,10 @@ void owl_window_move(owl_window *window, int new_x, int new_y) {
 
 void owl_window_resize(owl_window *window, int width, int height) {
 	if (!window) return;
+	if (window->width != width || window->height != height) {
+		window->resize_preview = false;
+		window->animation.active = false;
+	}
 	if (window->xwayland) {
 		window->width = width;
 		window->height = height;
@@ -1846,6 +1999,42 @@ void owl_window_resize(owl_window *window, int width, int height) {
 		return;
 	}
 	owl_xdg_toplevel_send_configure(window, width, height);
+}
+
+static void request_window_box_frame(owl_window *window, int width, int height) {
+	owl_display *display = window->display;
+	for (int i = 0; i < display->output_count; i++) {
+		owl_output *output = display->outputs[i];
+		if ((window->output && window->output != output) ||
+		    (int64_t)window->x + width <= output->x ||
+		    (int64_t)window->y + height <= output->y ||
+		    (int64_t)output->x + output->width <= window->x ||
+		    (int64_t)output->y + output->height <= window->y) continue;
+		request_output_frame(output);
+	}
+}
+
+void owl_window_resize_interactive(owl_window *window, int x, int y, int width, int height) {
+	request_window_box_frame(window, window->width, window->height);
+	window->x = x;
+	window->y = y;
+	owl_window_resize(window, width, height);
+	window->resize_preview = true;
+	request_window_box_frame(window, width, height);
+}
+
+void owl_window_set_resizing(owl_window *window, bool resizing) {
+	if (window->resizing == resizing) return;
+	window->resizing = resizing;
+	if (!window->xwayland) {
+		owl_xdg_toplevel_send_configure(window, window->width, window->height);
+	} else if (!resizing && window->resize_preview) {
+		request_window_box_frame(window, window->width, window->height);
+		window->resize_preview = false;
+		int width = window->width, height = window->height;
+		owl_window_get_rendered_size(window, &width, &height);
+		request_window_box_frame(window, width, height);
+	}
 }
 
 void owl_window_close(owl_window *window) {
@@ -1860,6 +2049,7 @@ void owl_window_close(owl_window *window) {
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen) {
 	if (!window) return;
 	window->fullscreen = fullscreen;
+	if (fullscreen) window->resize_preview = false;
 	if (window->xwayland) owl_xwayland_window_set_fullscreen(window, fullscreen);
 	owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_FULLSCREEN, window);
 	owl_foreign_toplevel_update_state(window->display, window);
@@ -1868,6 +2058,7 @@ void owl_window_set_fullscreen(owl_window *window, bool fullscreen) {
 void owl_window_set_tiled(owl_window *window, bool tiled) {
 	if (!window) return;
 	window->tiled = tiled;
+	if (tiled) window->resize_preview = false;
 }
 
 static struct wl_global *xdg_wm_base_global = NULL;
@@ -1912,6 +2103,7 @@ static void xdg_toplevel_set_app_id(
 	window->app_id = app_id ? strdup(app_id) : NULL;
 	debug("APPID window=%p app_id=\"%s\"\n", (void *)window, app_id ? app_id : "");
 	owl_foreign_toplevel_update_app_id(window->display, window);
+	owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_APP_ID_CHANGE, window);
 }
 
 static void xdg_toplevel_show_window_menu(
@@ -2030,6 +2222,11 @@ static void send_toplevel_configure(owl_window *window) {
 		*state = XDG_TOPLEVEL_STATE_FULLSCREEN;
 	}
 
+	if (window->resizing) {
+		uint32_t *state = wl_array_add(&states, sizeof(uint32_t));
+		*state = XDG_TOPLEVEL_STATE_RESIZING;
+	}
+
 	if (window->tiled) {
 		uint32_t *s;
 		s = wl_array_add(&states, sizeof(uint32_t));
@@ -2073,11 +2270,10 @@ static void xdg_surface_get_toplevel(
 	wl_resource_set_implementation(window->xdg_toplevel_resource, &toplevel_interface,
 	                               window, xdg_toplevel_destroy_handler);
 
-	send_toplevel_configure(window);
-	static uint32_t configure_serial = 1;
-	window->pending_serial = configure_serial;
-	window->pending_configure = true;
-	xdg_surface_send_configure(window->xdg_surface_resource, configure_serial++);
+	window->configure_sent = false;
+	window->configure_ack_pending = false;
+	window->configure_committed = false;
+	owl_xdg_toplevel_send_configure(window, window->width, window->height);
 }
 
 static uint32_t popup_configure_serial = 1;
@@ -2201,10 +2397,12 @@ static void popup_parent_origin(owl_popup *popup, int *x, int *y) {
 	if (popup->parent_popup) {
 		owl_popup_get_position(popup->parent_popup, x, y);
 	} else if (popup->parent_window) {
-		*x = popup->parent_window->x;
-		*y = popup->parent_window->y;
+		owl_box box = owl_window_get_visible_box(popup->parent_window);
+		*x = lroundf(box.x);
+		*y = lroundf(box.y);
 	} else if (popup->parent_layer) {
-		owl_layer_surface_get_origin(popup->parent_layer, x, y);
+		int width, height;
+		owl_layer_surface_get_box(popup->parent_layer, x, y, &width, &height);
 	} else {
 		*x = 0;
 		*y = 0;
@@ -2393,6 +2591,7 @@ static void xdg_popup_reposition(
 		xdg_popup_send_repositioned(resource, token);
 	}
 	popup_send_configure(popup);
+	if (popup->mapped) owl_display_request_frame(popup->display);
 }
 
 static const struct xdg_popup_interface popup_interface = {
@@ -2434,9 +2633,7 @@ static void xdg_popup_destroy_handler(struct wl_resource *resource) {
 	wl_list_remove(&popup->link);
 	free(popup);
 
-	for (int i = 0; i < display->output_count; i++) {
-		owl_render_frame(display, display->outputs[i]);
-	}
+	owl_display_request_frame(display);
 }
 
 static void xdg_surface_get_popup(
@@ -2499,10 +2696,15 @@ static void xdg_surface_set_window_geometry(
 	owl_window *window = wl_resource_get_user_data(resource);
 	if (!window) return;
 
-	window->geometry_x = x;
-	window->geometry_y = y;
-	window->geometry_width = width;
-	window->geometry_height = height;
+	if (width <= 0 || height <= 0) {
+		wl_resource_post_error(resource, XDG_SURFACE_ERROR_INVALID_SIZE, "window geometry must have a positive size");
+		return;
+	}
+	window->pending_geometry.x = x;
+	window->pending_geometry.y = y;
+	window->pending_geometry.width = width;
+	window->pending_geometry.height = height;
+	window->pending_geometry.set = true;
 
 	debug("GEOM window=%p app_id=%s geom=(%d,%d %dx%d) window_pos=(%d,%d) window_size=(%dx%d)\n",
 	      (void *)window, window->app_id ? window->app_id : "?",
@@ -2525,6 +2727,11 @@ static void xdg_surface_ack_configure(
 	if (window->pending_serial == serial) {
 		window->pending_configure = false;
 	}
+	if (window->xdg_toplevel_resource && window->configure_sent &&
+	    serial_at_least(window->pending_serial, serial)) {
+		window->acked_serial = serial;
+		window->configure_ack_pending = true;
+	}
 }
 
 static const struct xdg_surface_interface xdg_surf_interface = {
@@ -2539,6 +2746,7 @@ static void xdg_surface_destroy_handler(struct wl_resource *resource) {
 	owl_window *window = wl_resource_get_user_data(resource);
 	if (!window) return;
 
+	owl_render_animate_close(window);
 	owl_window_end_resize_wait(window);
 
 	if (window->popup) {
@@ -2552,6 +2760,7 @@ static void xdg_surface_destroy_handler(struct wl_resource *resource) {
 		window->mapped = false;
 		owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_DESTROY, window);
 		owl_foreign_toplevel_closed(window->display, window);
+		owl_display_request_frame(window->display);
 	}
 
 	if (window->xdg_toplevel_resource)
@@ -2781,13 +2990,20 @@ void owl_xdg_toplevel_send_configure(owl_window *window, int width, int height) 
 
 	window->width = width;
 	window->height = height;
-
+	unsigned int states = (window->focused ? 1u : 0u) |
+	                      (window->fullscreen ? 2u : 0u) | (window->tiled ? 4u : 0u) |
+	                      (window->resizing ? 8u : 0u);
+	if (window->configure_sent && window->configured_width == width &&
+	    window->configured_height == height && window->configured_states == states) return;
+	window->configure_sent = true;
+	window->configured_width = width;
+	window->configured_height = height;
+	window->configured_states = states;
 	send_toplevel_configure(window);
 
-	static uint32_t serial = 1;
-	window->pending_serial = serial;
+	window->pending_serial = wl_display_next_serial(window->display->wayland_display);
 	window->pending_configure = true;
-	xdg_surface_send_configure(window->xdg_surface_resource, serial++);
+	xdg_surface_send_configure(window->xdg_surface_resource, window->pending_serial);
 }
 
 void owl_xdg_toplevel_send_close(owl_window *window) {
@@ -2797,31 +3013,71 @@ void owl_xdg_toplevel_send_close(owl_window *window) {
 
 void owl_window_end_resize_wait(owl_window *window) {
 	window->waiting_for_first_frame = false;
-	if (!window->resize_frame_timer) return;
-	wl_event_source_remove(window->resize_frame_timer);
-	window->resize_frame_timer = NULL;
+	owl_output *output = window->resize_output;
+	if (!output) return;
+	window->resize_output = NULL;
+	if (--output->layout_waiting == 0) wl_event_source_timer_update(output->layout_frame_timer, 0);
+	owl_output_request_frame(output);
 }
 
-static int resize_frame_timeout(void *data) {
-	owl_window *window = data;
-	owl_window_end_resize_wait(window);
-	owl_display_request_frame(window->display);
+static void finish_output_resize(owl_output *output) {
+	if (!output->layout_waiting) return;
+	owl_window *window;
+	wl_list_for_each(window, &output->display->windows, link) {
+		if (window->resize_output == output) owl_window_end_resize_wait(window);
+	}
+}
+
+static int layout_resize_timeout(void *data) {
+	finish_output_resize(data);
 	return 0;
 }
 
+static void track_resize_output(owl_window *window) {
+	owl_output *output = window->output;
+	if (!output) {
+		output = owl_output_at(window->display, window->x + window->width / 2,
+		                       window->y + window->height / 2);
+	}
+	if (!output || output->powered_off || window->x >= (int64_t)output->x + output->width ||
+	    (int64_t)window->x + window->width <= output->x ||
+	    window->y >= (int64_t)output->y + output->height ||
+	    (int64_t)window->y + window->height <= output->y) {
+		owl_window_end_resize_wait(window);
+		return;
+	}
+	if (window->resize_output == output) return;
+	if (window->resize_output) {
+		bool first_frame = window->waiting_for_first_frame;
+		owl_window_end_resize_wait(window);
+		window->waiting_for_first_frame = first_frame;
+	}
+	if (!output->layout_frame_timer) {
+		output->layout_frame_timer = wl_event_loop_add_timer(
+			window->display->event_loop, layout_resize_timeout, output);
+	}
+	if (!output->layout_frame_timer || (!output->layout_waiting &&
+	    wl_event_source_timer_update(output->layout_frame_timer, OWL_LAYOUT_DEADLINE_MS) < 0)) {
+		window->waiting_for_first_frame = false;
+		return;
+	}
+	output->layout_waiting++;
+	window->resize_output = output;
+	owl_output_request_frame(output);
+}
+
 void owl_window_wait_for_resize(owl_window *window) {
-	if (!window->mapped || window->resize_frame_timer || window->width <= 0 || window->height <= 0) return;
+	if (!window->mapped || window->hidden || window->width <= 0 || window->height <= 0) return;
 
 	int width, height;
-	if (!owl_window_get_rendered_size(window, &width, &height) ||
-	    (width == window->width && height == window->height)) return;
-
-	window->resize_frame_timer = wl_event_loop_add_timer(
-		window->display->event_loop, resize_frame_timeout, window);
-	if (window->resize_frame_timer &&
-	    wl_event_source_timer_update(window->resize_frame_timer, 150) < 0) {
+	if (!owl_window_get_rendered_size(window, &width, &height)) return;
+	if (width == window->width && height == window->height &&
+	    (!window->resize_output || window->xwayland)) {
 		owl_window_end_resize_wait(window);
+		return;
 	}
+	window->resize_serial = window->pending_serial;
+	track_resize_output(window);
 }
 
 void owl_window_map(owl_window *window) {
@@ -2833,10 +3089,11 @@ void owl_window_map(owl_window *window) {
 		owl_foreign_toplevel_map(window->display, window);
 
 		owl_window_wait_for_resize(window);
-		window->waiting_for_first_frame = window->resize_frame_timer != NULL;
+		window->waiting_for_first_frame = window->resize_output != NULL;
+		window->animation.opening = window->display->animation_duration_ms > 0;
 	}
 
-	if (!window->display->running) owl_display_request_frame(window->display);
+	if (window->xwayland && window->surface) request_surface_frame(window->surface);
 }
 
 static uint32_t layer_surface_configure_serial = 1;
@@ -2849,8 +3106,8 @@ static void layer_surface_set_size(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->width = width;
-	surface->height = height;
+	surface->pending.width = width;
+	surface->pending.height = height;
 }
 
 static void layer_surface_set_anchor(
@@ -2860,7 +3117,7 @@ static void layer_surface_set_anchor(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->anchor = anchor;
+	surface->pending.anchor = anchor;
 }
 
 static void layer_surface_set_exclusive_zone(
@@ -2870,7 +3127,7 @@ static void layer_surface_set_exclusive_zone(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->exclusive_zone = zone;
+	surface->pending.exclusive_zone = zone;
 }
 
 static void layer_surface_set_margin(
@@ -2883,10 +3140,10 @@ static void layer_surface_set_margin(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->margin_top = top;
-	surface->margin_right = right;
-	surface->margin_bottom = bottom;
-	surface->margin_left = left;
+	surface->pending.margin_top = top;
+	surface->pending.margin_right = right;
+	surface->pending.margin_bottom = bottom;
+	surface->pending.margin_left = left;
 }
 
 static void layer_surface_set_keyboard_interactivity(
@@ -2896,7 +3153,7 @@ static void layer_surface_set_keyboard_interactivity(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->keyboard_interactivity = keyboard_interactivity;
+	surface->pending.keyboard_interactivity = keyboard_interactivity;
 }
 
 static void layer_surface_get_popup(
@@ -2935,7 +3192,7 @@ static void layer_surface_set_layer(
     ) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
-	surface->layer = layer;
+	surface->pending.layer = layer;
 }
 
 static void layer_surface_set_exclusive_edge(
@@ -2958,13 +3215,45 @@ static const struct zwlr_layer_surface_v1_interface layer_surf_interface = {
 	.set_exclusive_edge = layer_surface_set_exclusive_edge,
 };
 
+static void layer_surface_unmap(owl_layer_surface *layer) {
+	if (!layer->mapped) return;
+	if (layer->output && layer->layer == OWL_LAYER_BACKGROUND) layer->output->background_revision++;
+	layer->mapped = false;
+	owl_display *display = layer->display;
+	owl_popup *popup;
+	wl_list_for_each(popup, &display->popups, link) {
+		owl_popup *root = popup;
+		while (root->parent_popup) root = root->parent_popup;
+		if (root->parent_layer != layer || popup->dismissed) continue;
+		if (display->popup_grab == popup) display->popup_grab = NULL;
+		popup->grabbed = false;
+		popup->dismissed = true;
+		popup->mapped = false;
+		if (popup->window) {
+			popup->window->mapped = false;
+			if (popup->window->surface && display->keyboard_focus == popup->window->surface) {
+				owl_seat_set_keyboard_focus(display, NULL);
+			}
+			if (popup->window->surface && display->pointer_focus == popup->window->surface) {
+				owl_seat_set_pointer_focus(display, NULL, 0, 0);
+			}
+		}
+		if (popup->resource) xdg_popup_send_popup_done(popup->resource);
+	}
+	if (layer->surface && display->keyboard_focus == layer->surface) owl_seat_set_keyboard_focus(display, NULL);
+	if (layer->surface && display->pointer_focus == layer->surface) owl_seat_set_pointer_focus(display, NULL, 0, 0);
+	owl_invoke_layer_surface_callback(display, OWL_LAYER_SURFACE_EVENT_UNMAP, layer);
+	owl_output_request_frame(layer->output);
+}
+
 static void layer_surface_destroy_handler(struct wl_resource *resource) {
 	owl_layer_surface *surface = wl_resource_get_user_data(resource);
 	if (!surface) return;
 
-	if (surface->mapped) {
-		surface->mapped = false;
-		owl_invoke_layer_surface_callback(surface->display, OWL_LAYER_SURFACE_EVENT_UNMAP, surface);
+	layer_surface_unmap(surface);
+	owl_popup *popup;
+	wl_list_for_each(popup, &surface->display->popups, link) {
+		if (popup->parent_layer == surface) popup->parent_layer = NULL;
 	}
 
 	owl_invoke_layer_surface_callback(surface->display, OWL_LAYER_SURFACE_EVENT_DESTROY, surface);
@@ -3018,6 +3307,60 @@ static void owl_layer_surface_send_configure_impl(
 	zwlr_layer_surface_v1_send_configure(ls->layer_surface_resource, layer_surface_configure_serial++, width, height);
 }
 
+static void layer_surface_apply_pending(owl_layer_surface *layer) {
+	owl_layer_state *pending = &layer->pending;
+	layer->layer = pending->layer;
+	layer->anchor = pending->anchor;
+	layer->exclusive_zone = pending->exclusive_zone;
+	layer->margin_top = pending->margin_top;
+	layer->margin_right = pending->margin_right;
+	layer->margin_bottom = pending->margin_bottom;
+	layer->margin_left = pending->margin_left;
+	layer->keyboard_interactivity = pending->keyboard_interactivity;
+	layer->width = pending->width;
+	layer->height = pending->height;
+}
+
+static void layer_surface_commit(owl_layer_surface *layer, bool null_buffer) {
+	if (null_buffer && layer->mapped) {
+		owl_surface *surface = layer->surface;
+		surface->has_content = false;
+		surface->shm_texture_valid = false;
+		owl_surface_release_dmabuf(surface);
+		layer_surface_unmap(layer);
+		layer->initial_configure_sent = false;
+		layer->pending_serial = 0;
+		layer->configured_width = 0;
+		layer->configured_height = 0;
+		layer->pending = (owl_layer_state){.layer = layer->initial_layer};
+		layer_surface_apply_pending(layer);
+		return;
+	}
+
+	const owl_layer_state *pending = &layer->pending;
+	bool placement_changed = layer->anchor != pending->anchor ||
+		layer->margin_top != pending->margin_top || layer->margin_right != pending->margin_right ||
+		layer->margin_bottom != pending->margin_bottom || layer->margin_left != pending->margin_left;
+	bool size_changed = layer->width != pending->width || layer->height != pending->height;
+	bool zone_changed = (layer->exclusive_zone > 0 || pending->exclusive_zone > 0) &&
+		(layer->exclusive_zone != pending->exclusive_zone || placement_changed);
+	bool layer_changed = layer->layer != pending->layer;
+	if (layer->mapped && layer->output && (placement_changed || layer_changed) &&
+	    (layer->layer == OWL_LAYER_BACKGROUND || pending->layer == OWL_LAYER_BACKGROUND)) {
+		layer->output->background_revision++;
+	}
+	layer_surface_apply_pending(layer);
+	if (!layer->initial_configure_sent) {
+		owl_layer_surface_send_initial_configure(layer);
+	} else if (size_changed || placement_changed) {
+		owl_layer_surface_send_configure_impl(layer, layer->width, layer->height);
+	}
+	if (layer->mapped && (placement_changed || layer_changed)) owl_output_request_frame(layer->output);
+	if (layer->mapped && zone_changed) {
+		owl_invoke_layer_surface_callback(layer->display, OWL_LAYER_SURFACE_EVENT_LAYOUT_CHANGE, layer);
+	}
+}
+
 static void layer_shell_get_layer_surface(
         struct wl_client *client,
         struct wl_resource *resource,
@@ -3049,6 +3392,8 @@ static void layer_shell_get_layer_surface(
 	ls->display = display;
 	ls->surface = wl_surface;
 	ls->layer = layer;
+	ls->initial_layer = layer;
+	ls->pending.layer = layer;
 	ls->namespace = namespace ? strdup(namespace) : NULL;
 	ls->anchor = 0;
 	ls->exclusive_zone = 0;
@@ -3145,8 +3490,14 @@ struct wl_event_loop *owl_display_get_event_loop(owl_display *display) {
 void owl_display_request_frame(owl_display *display) {
 	if (!display) return;
 	for (int i = 0; i < display->output_count; i++) {
-		owl_render_frame(display, display->outputs[i]);
+		owl_output_request_frame(display->outputs[i]);
 	}
+}
+
+void owl_output_request_frame(owl_output *output) {
+	if (!output) return;
+	if (output->display->render_stats_timer) output->display->render_stats.requests++;
+	output->frame_requested = true;
 }
 
 static struct wl_global *xdg_output_manager_global = NULL;
@@ -3327,6 +3678,7 @@ static owl_output *create_output(
 	if (!output) return NULL;
 
 	output->display = display;
+	wl_list_init(&output->presentation_feedback);
 	output->drm_connector_id = connector->connector_id;
 	output->drm_crtc_id = crtc->crtc_id;
 	memcpy(output->drm_mode, &connector->modes[0], sizeof(drmModeModeInfo));
@@ -3395,9 +3747,18 @@ static owl_output *create_output(
 static void destroy_output(owl_output *output) {
 	if (!output) return;
 
+	owl_render_output_cleanup(output);
+	finish_output_resize(output);
 	if (output->layout_frame_timer) wl_event_source_remove(output->layout_frame_timer);
 	if (output->wl_output_global) wl_global_destroy(output->wl_output_global);
-	if (output->current_bo) gbm_surface_release_buffer(output->gbm_surface, output->current_bo);
+	struct wl_resource *resource;
+	wl_resource_for_each(resource, &output->display->output_resources) {
+		if (wl_resource_get_user_data(resource) == output) wl_resource_set_user_data(resource, NULL);
+	}
+	wl_resource_for_each(resource, &output->display->xdg_output_resources) {
+		if (wl_resource_get_user_data(resource) == output) wl_resource_set_user_data(resource, NULL);
+	}
+	owl_output_drop_buffers(output);
 	if (output->egl_surface) eglDestroySurface(output->display->egl_display, output->egl_surface);
 	if (output->gbm_surface) gbm_surface_destroy(output->gbm_surface);
 
@@ -3485,6 +3846,7 @@ static void setup_connector(
 
 static void remove_output(owl_display *display, int index) {
 	owl_output *output = display->outputs[index];
+	owl_presentation_discard_unsampled(output);
 
 	for (int i = 0; i < display->layer_surface_count; i++) {
 		owl_layer_surface *ls = display->layer_surfaces[i];
@@ -3588,6 +3950,7 @@ void owl_output_init(owl_display *display) {
 		if (!output) return;
 
 		output->display = display;
+		wl_list_init(&output->presentation_feedback);
 		output->width = 1920;
 		output->height = 1080;
 		output->pixel_width = 1920;
@@ -3724,6 +4087,7 @@ static void output_changed(owl_output *output, bool resized) {
 		}
 		owl_invoke_output_callback(display, OWL_OUTPUT_EVENT_MODE_CHANGE, output);
 	}
+	owl_invoke_output_callback(display, OWL_OUTPUT_EVENT_CHANGED, output);
 
 	owl_update_surface_outputs(display);
 	if (display->xwayland_unscaled) owl_outputs_resend_xwayland(display);
@@ -3731,6 +4095,7 @@ static void output_changed(owl_output *output, bool resized) {
 }
 
 void owl_output_drop_buffers(owl_output *output) {
+	owl_presentation_discard_frame(output);
 	if (output->current_bo) {
 		gbm_surface_release_buffer(output->gbm_surface, output->current_bo);
 		output->current_bo = NULL;
@@ -3740,6 +4105,7 @@ void owl_output_drop_buffers(owl_output *output) {
 		output->next_bo = NULL;
 	}
 	output->page_flip_pending = false;
+	output->page_flip_token = 0;
 }
 
 bool owl_output_set_mode(
@@ -3878,14 +4244,25 @@ void owl_output_set_power(owl_output *output, bool on) {
 	drmModeFreeConnector(connector);
 
 	output->powered_off = !on;
+	if (!on) {
+		owl_presentation_discard_unsampled(output);
+		owl_presentation_discard_frame(output);
+	}
+	owl_invoke_output_callback(display, OWL_OUTPUT_EVENT_CHANGED, output);
 	fprintf(stderr, "owl: output %s powered %s\n", output->name, on ? "on" : "off");
 	if (on) {
-		owl_render_frame(display, output);
+		owl_output_request_frame(output);
 	}
 }
 
 bool owl_output_is_powered_off(owl_output *output) {
 	return output && output->powered_off;
+}
+
+int owl_output_get_refresh_mhz(const owl_output *output) {
+	drmModeModeInfo mode;
+	memcpy(&mode, output->drm_mode, sizeof(mode));
+	return mode.vrefresh * 1000;
 }
 
 typedef struct {
@@ -4452,9 +4829,7 @@ static void screencopy_frame_start(
 	frame->state = OWL_SCREENCOPY_FRAME_COPYING;
 	frame->with_damage = with_damage;
 
-	if (frame->output) {
-		owl_render_frame(frame->display, frame->output);
-	}
+	owl_output_request_frame(frame->output);
 }
 
 static void screencopy_frame_copy(
@@ -5098,6 +5473,20 @@ static bool init_egl(owl_display *display) {
 	return true;
 }
 
+static owl_display *drm_event_display;
+
+int owl_output_submit_page_flip(owl_output *output, uint32_t framebuffer) {
+	owl_display *display = output->display;
+	uintptr_t token = ++display->next_page_flip_token;
+	if (!token) token = ++display->next_page_flip_token;
+
+	// A delayed DRM event can outlive the output that submitted it.
+	int result = drmModePageFlip(display->drm_fd, output->drm_crtc_id, framebuffer,
+	                             DRM_MODE_PAGE_FLIP_EVENT, (void *)token);
+	if (!result) output->page_flip_token = token;
+	return result;
+}
+
 static void page_flip_handler(
         int fd,
         unsigned int sequence,
@@ -5105,28 +5494,30 @@ static void page_flip_handler(
         unsigned int tv_usec,
         void *user_data
     ) {
-	owl_output *output = user_data;
-
-	if (output && output->page_flip_pending) {
+	uintptr_t token = (uintptr_t)user_data;
+	for (int i = 0; i < drm_event_display->output_count; i++) {
+		owl_output *output = drm_event_display->outputs[i];
+		if (!output->page_flip_pending || output->page_flip_token != token) continue;
 		output->page_flip_pending = false;
+		output->page_flip_token = 0;
 		if (output->current_bo) {
 			gbm_surface_release_buffer(output->gbm_surface, output->current_bo);
 		}
 		output->current_bo = output->next_bo;
 		output->next_bo = NULL;
-
-		if (output->display && output->frame_requested) {
-			owl_render_frame(output->display, output);
-		}
+		owl_presentation_page_flip(output, sequence, tv_sec, tv_usec);
+		break;
 	}
 }
 
-static void handle_drm_event(int fd) {
+static void handle_drm_event(owl_display *display) {
 	drmEventContext event_context = {
 		.version = 2,
 		.page_flip_handler = page_flip_handler,
 	};
-	drmHandleEvent(fd, &event_context);
+	drm_event_display = display;
+	drmHandleEvent(display->drm_fd, &event_context);
+	drm_event_display = NULL;
 }
 
 typedef struct owl_dmabuf_table_entry {
@@ -5721,6 +6112,7 @@ static void session_lock_surface_destroy_handler(struct wl_resource *resource) {
 	if (!lock_surface) return;
 
 	owl_display *display = lock_surface->display;
+	if (display->locked) owl_output_request_frame(lock_surface->output);
 	for (int i = 0; i < display->lock_surface_count; i++) {
 		if (display->lock_surfaces[i] == lock_surface) {
 			memmove(&display->lock_surfaces[i], &display->lock_surfaces[i + 1],
@@ -5754,6 +6146,17 @@ static const struct ext_session_lock_surface_v1_interface session_lock_surface_i
 	.ack_configure = session_lock_surface_ack_configure,
 };
 
+void owl_set_lock_callback(owl_display *display, owl_lock_callback callback, void *data) {
+	display->lock_callback = callback;
+	display->lock_callback_data = data;
+}
+
+static void set_session_locked(owl_display *display, bool locked) {
+	display->locked = locked;
+	owl_display_request_frame(display);
+	if (display->lock_callback) display->lock_callback(display, display->lock_callback_data);
+}
+
 static void session_lock_destroy_handler(struct wl_resource *resource) {
 	owl_session_lock *lock = wl_resource_get_user_data(resource);
 	if (!lock) return;
@@ -5768,7 +6171,7 @@ static void session_lock_destroy_handler(struct wl_resource *resource) {
 
 	if (display->session_lock == lock) {
 		display->session_lock = NULL;
-		display->locked = false;
+		set_session_locked(display, false);
 	}
 	free(lock);
 }
@@ -5846,8 +6249,8 @@ static void session_lock_unlock_and_destroy(
 	}
 
 	owl_display *display = lock->display;
-	display->locked = false;
 	display->session_lock = NULL;
+	set_session_locked(display, false);
 
 	wl_resource_destroy(resource);
 }
@@ -5897,8 +6300,8 @@ static void session_lock_manager_lock(
 	wl_resource_set_implementation(lock->resource, &session_lock_impl, lock, session_lock_destroy_handler);
 
 	display->session_lock = lock;
-	display->locked = true;
 	lock->locked = true;
+	set_session_locked(display, true);
 
 	ext_session_lock_v1_send_locked(lock->resource);
 }
@@ -6048,6 +6451,7 @@ owl_display *owl_display_create(void) {
 	owl_render_init(display);
 	owl_dmabuf_init(display);
 	owl_viewporter_init(display);
+	owl_presentation_init(display);
 	owl_session_lock_init(display);
 	owl_idle_init(display);
 	owl_activation_init(display);
@@ -6066,6 +6470,7 @@ owl_display *owl_display_create(void) {
 
 void owl_display_destroy(owl_display *display) {
 	if (!display) return;
+	display->animation_duration_ms = 0;
 
 	for (int i = 0; i < 2; i++) {
 		if (display->signal_sources[i]) wl_event_source_remove(display->signal_sources[i]);
@@ -6073,6 +6478,7 @@ void owl_display_destroy(owl_display *display) {
 	}
 
 	if (display->wayland_display) wl_display_destroy_clients(display->wayland_display);
+	owl_presentation_cleanup(display);
 
 	owl_xwayland_cleanup(display);
 	owl_pointer_constraints_cleanup(display);
@@ -6095,7 +6501,8 @@ void owl_display_destroy(owl_display *display) {
 	owl_input_cleanup(display);
 	owl_output_cleanup(display);
 
-	if (display->headless_frame_timer) wl_event_source_remove(display->headless_frame_timer);
+	if (display->frame_callback_timer) wl_event_source_remove(display->frame_callback_timer);
+	if (display->render_stats_timer) wl_event_source_remove(display->render_stats_timer);
 	if (display->egl_context) eglDestroyContext(display->egl_display, display->egl_context);
 	if (display->egl_display) eglTerminate(display->egl_display);
 	if (display->gbm_device) gbm_device_destroy(display->gbm_device);
@@ -6109,15 +6516,53 @@ void owl_display_destroy(owl_display *display) {
 	free(display);
 }
 
-static int headless_frame_tick(void *data) {
+static int frame_callback_tick(void *data) {
 	owl_display *display = data;
 
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	uint32_t time_ms = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 
+	display->frame_callback_pending = false;
 	owl_surface_send_frame_done(display, time_ms);
-	wl_event_source_timer_update(display->headless_frame_timer, 16);
+	return 0;
+}
+
+static void schedule_frame_callbacks(owl_display *display) {
+	if (display->frame_callback_pending) return;
+	if (!display->frame_callback_timer) {
+		display->frame_callback_timer = wl_event_loop_add_timer(
+			display->event_loop, frame_callback_tick, display);
+	}
+	if (display->frame_callback_timer &&
+	    wl_event_source_timer_update(display->frame_callback_timer, 16) == 0) {
+		display->frame_callback_pending = true;
+	}
+}
+
+static void render_requested_frames(owl_display *display) {
+	if (display->headless) return;
+	for (int i = 0; i < display->output_count; i++) {
+		owl_output *output = display->outputs[i];
+		if (output->frame_requested && !output->page_flip_pending && !output->powered_off) {
+			owl_render_frame(display, output);
+		}
+	}
+}
+
+static int report_render_stats(void *data) {
+	owl_display *display = data;
+	fprintf(stderr, "owl: render stats (5s): frames=%llu requests=%llu surface_updates=%llu "
+	                "skipped_updates=%llu shm_uploads=%llu shm_bytes=%llu blur_refreshes=%llu\n",
+	        (unsigned long long)display->render_stats.frames,
+	        (unsigned long long)display->render_stats.requests,
+	        (unsigned long long)display->render_stats.surface_updates,
+	        (unsigned long long)display->render_stats.skipped_updates,
+	        (unsigned long long)display->render_stats.shm_uploads,
+	        (unsigned long long)display->render_stats.shm_bytes,
+	        (unsigned long long)display->render_stats.blur_refreshes);
+	memset(&display->render_stats, 0, sizeof(display->render_stats));
+	wl_event_source_timer_update(display->render_stats_timer, 5000);
 	return 0;
 }
 
@@ -6125,16 +6570,12 @@ void owl_display_run(owl_display *display) {
 	if (!display) return;
 
 	display->running = true;
-
-	for (int i = 0; i < display->output_count; i++) {
-		owl_render_frame(display, display->outputs[i]);
+	if (getenv("OWL_RENDER_STATS") && !display->render_stats_timer) {
+		display->render_stats_timer = wl_event_loop_add_timer(display->event_loop, report_render_stats, display);
+		if (display->render_stats_timer) wl_event_source_timer_update(display->render_stats_timer, 5000);
 	}
 
-	if (display->headless) {
-		display->headless_frame_timer = wl_event_loop_add_timer(display->event_loop,
-			headless_frame_tick, display);
-		wl_event_source_timer_update(display->headless_frame_timer, 16);
-	}
+	owl_display_request_frame(display);
 
 	struct pollfd fds[2] = {
 		{ .fd = wl_event_loop_get_fd(display->event_loop), .events = POLLIN },
@@ -6142,26 +6583,22 @@ void owl_display_run(owl_display *display) {
 	};
 
 	while (display->running) {
+		render_requested_frames(display);
 		wl_display_flush_clients(display->wayland_display);
 		if (poll(fds, 2, -1) < 0) {
 			if (errno == EINTR) continue;
 			break;
 		}
 		if (fds[1].revents & POLLIN) {
-			handle_drm_event(display->drm_fd);
+			handle_drm_event(display);
 		} else if (fds[1].revents) {
 			fds[1].fd = -1;
 		}
 		if (fds[0].revents) {
 			wl_event_loop_dispatch(display->event_loop, 0);
-			owl_display_request_frame(display);
 		}
 		if (owl_session_take_needs_redraw(display)) {
-			for (int i = 0; i < display->output_count; i++) {
-				if (display->outputs[i]) {
-					owl_render_frame(display, display->outputs[i]);
-				}
-			}
+			owl_display_request_frame(display);
 		}
 	}
 }

@@ -21,8 +21,6 @@ libudev
 libseat
 xcb
 Xcursor
-cairo
-pango. 
 #+end_src
 
 a C23 compiler with =#embed= is required (GCC 15 or Clang 19).
@@ -47,4 +45,38 @@ ninja -C build
 
 * Configuration
 on first start oxwc writes =~/.config/oxwc/config.lua= and =~/.config/oxwc/lib/oxwc.lua= (type definitions for the lua language server). saving the config reloads it. TODO: documentation on lua api 
+
+When upgrading from a build with the bundled =oxwc-bar=, remove its autostart
+entry, the =oxwc.bar= settings, and bindings that call =oxwc.toggle_bar()= or
+=oxwc.show_keybinds()= from your existing config. Use =oxwc-msg keybinds= to
+list configured shortcuts. External panels can use Wayland layer shell.
+
+Set =blur = true= in an =oxwc.rule.add= entry to blur the wallpaper behind a
+translucent window. For example, =oxwc.rule.add({ app_id = "foot", blur = true })=
+enables blur for newly opened Foot windows when their background opacity is set
+below 1. If an existing rule matches the app, add =blur = true= to that rule.
+
+=oxwc.blur.set_strength(1.0)= sets the blur spread. The range is 0 to 2, and 0
+disables blur. =oxwc.blur.set_passes(1)= sets the number of horizontal and
+vertical pass pairs, from 1 to 3. Each additional pair softens the blur and
+adds two quarter-resolution draws. Both defaults are shown here.
+
+With a single wallpaper surface per output, oxwc reuses the blurred texture
+until the wallpaper, output geometry or blur settings change.
+
+Set =oxwc.border.set_radius(8)= to round window content, borders, and wallpaper
+blur together. The radius is in logical pixels and defaults to 0. Fullscreen
+windows keep square corners.
+
+* Shell and bar IPC
+
+External shells and panels can read desktop state and issue commands through the
+local oxwc socket. See [[file:docs/ipc.md][the IPC protocol reference]] for subscriptions,
+snapshot fields, and window and workspace controls.
+
+* Render diagnostics
+
+Launch with =OWL_RENDER_STATS=1= to log five-second totals for submitted frames,
+output redraw requests, surface updates that request or skip redraws, SHM upload
+bytes, and wallpaper blur refreshes. The counters are off by default.
 
