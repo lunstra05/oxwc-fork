@@ -235,7 +235,8 @@ typedef struct owl_window {
 	bool waiting_for_first_frame;
 	struct {
 		owl_box from, painted;
-		float from_radius, painted_radius;
+		int neighbor_dx, neighbor_dy;
+		float from_radius, painted_radius, painted_opacity;
 		uint32_t start_ms;
 		int border_width, duration_ms;
 		bool active, opening, entering, started, painted_valid;
@@ -322,10 +323,13 @@ void owl_window_resize(owl_window *window, int width, int height);
 void owl_window_resize_interactive(owl_window *window, int x, int y, int width, int height);
 void owl_window_set_resizing(owl_window *window, bool resizing);
 void owl_window_wait_for_resize(owl_window *window);
+void owl_window_wait_for_configure(owl_window *window);
 void owl_window_end_resize_wait(owl_window *window);
 bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
 owl_box owl_window_get_visible_box(owl_window *window);
+bool owl_window_contains(owl_window *window, double x, double y);
 void owl_window_animate_layout(owl_window *window);
+void owl_window_animate_neighbor(owl_window *window, const owl_window *entry);
 void owl_window_stop_animation(owl_window *window);
 void owl_window_close(owl_window *window);
 void owl_window_set_fullscreen(owl_window *window, bool fullscreen);

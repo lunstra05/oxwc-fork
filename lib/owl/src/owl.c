@@ -877,7 +877,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 	bool current_resize_commit = window && window->resize_output && !window->xwayland &&
 		window->configure_committed && serial_at_least(window->committed_serial, window->resize_serial);
 	if (current_resize_commit && !surface->current.buffer && !null_buffer &&
-	    geometry_changed && resize_geometry_matches(window)) {
+	    resize_geometry_matches(window)) {
 		owl_window_end_resize_wait(window);
 	}
 
@@ -908,7 +908,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 		surface->has_content = true;
 
 		if (texture && window && window->resize_output) {
-			if (current_resize_commit || (window->xwayland && resize_geometry_matches(window))) {
+			if ((current_resize_commit && !window->tiled) ||
+			    ((current_resize_commit || window->xwayland) && resize_geometry_matches(window))) {
 				owl_window_end_resize_wait(window);
 			}
 		}
@@ -2014,7 +2015,7 @@ void owl_window_move(owl_window *window, int new_x, int new_y) {
 	if (window->x != new_x || window->y != new_y) {
 		if (!window->output) window->display->surface_outputs_dirty = true;
 		window->resize_preview = false;
-		window->animation.active = false;
+		if (!window->tiled || !window->animation.entering) window->animation.active = false;
 	}
 	window->x = new_x;
 	window->y = new_y;
@@ -2029,7 +2030,7 @@ void owl_window_resize(owl_window *window, int width, int height) {
 	if (window->width != width || window->height != height) {
 		if (!window->output) window->display->surface_outputs_dirty = true;
 		window->resize_preview = false;
-		window->animation.active = false;
+		if (!window->tiled || !window->animation.entering) window->animation.active = false;
 	}
 	if (window->xwayland) {
 		window->width = width;
@@ -3129,6 +3130,16 @@ void owl_window_wait_for_resize(owl_window *window) {
 		owl_window_end_resize_wait(window);
 		return;
 	}
+	window->resize_serial = window->pending_serial;
+	track_resize_output(window);
+}
+
+void owl_window_wait_for_configure(owl_window *window) {
+	if (window->display->headless || window->xwayland || !window->mapped || window->hidden ||
+	    !window->configure_sent || !window->surface || !window->surface->texture_id ||
+	    (window->configure_committed && serial_at_least(window->committed_serial, window->pending_serial)))
+		return;
+
 	window->resize_serial = window->pending_serial;
 	track_resize_output(window);
 }

@@ -127,6 +127,7 @@ static const char *rounded_fragment_shader_source =
     "uniform float border_width;\n"
     "uniform float shadow_radius;\n"
     "uniform float brightness;\n"
+    "uniform float opacity;\n"
     "uniform vec4 border_color;\n"
     "float edge_distance(vec2 offset) {\n"
     "    vec2 q = abs(offset) - clip_half_size + radius;\n"
@@ -143,7 +144,7 @@ static const char *rounded_fragment_shader_source =
     "        float outside = 1.0 - smoothstep(-antialias, antialias, distance - border_width);\n"
     "        gl_FragColor = border_color * max(outside - inside, 0.0);\n"
     "    } else {\n"
-    "        gl_FragColor = texture2D(texture0, v_texcoord) * vec4(vec3(brightness), 1.0) * inside;\n"
+    "        gl_FragColor = texture2D(texture0, v_texcoord) * vec4(vec3(brightness), 1.0) * (inside * opacity);\n"
     "    }\n"
     "}\n";
 
@@ -195,6 +196,7 @@ static struct {
     GLint screen_size, surface_pos, surface_size, src_rect;
     GLint center, half_size, radius, antialias, border_width, shadow_radius, color;
     GLint brightness;
+    GLint opacity;
 } rounded_shader;
 
 static struct {
@@ -295,7 +297,10 @@ static bool init_rounded_shader(void) {
             rounded_shader.border_width = glGetUniformLocation(program, "border_width");
             rounded_shader.shadow_radius = glGetUniformLocation(program, "shadow_radius");
             rounded_shader.brightness = glGetUniformLocation(program, "brightness");
+            rounded_shader.opacity = glGetUniformLocation(program, "opacity");
             rounded_shader.color = glGetUniformLocation(program, "border_color");
+            glUseProgram(program);
+            glUniform1f(rounded_shader.opacity, 1);
         } else {
             char log[512];
             glGetProgramInfoLog(program, sizeof(log), NULL, log);
@@ -960,7 +965,9 @@ static void render_surface(
         float scale_x,
         float scale_y,
         const struct rounded_rect *clip,
-        float brightness
+        float brightness,
+        float offset_x,
+        float offset_y
     ) {
 	if (!surface || surface->texture_id == 0)
 		return;
@@ -984,6 +991,8 @@ static void render_surface(
 	float top = snap_to_pixel(y - render_origin_y);
 	float w = snap_to_pixel(x - render_origin_x + width * scale_x) - left;
 	float h = snap_to_pixel(y - render_origin_y + height * scale_y) - top;
+	left += offset_x;
+	top += offset_y;
 	if (frame_presentation_output && !wl_list_empty(&surface->current.presentation_feedback) &&
 	    w > 0 && h > 0 && left < current_screen_width && top < current_screen_height &&
 	    left + w > 0 && top + h > 0 &&
@@ -1000,7 +1009,7 @@ static void render_surface(
 }
 
 void owl_render_surface(owl_display *display, owl_surface *surface, int x, int y) {
-	render_surface(display, surface, x, y, 1, 1, NULL, 1);
+	render_surface(display, surface, x, y, 1, 1, NULL, 1, 0, 0);
 }
 
 /**
@@ -1014,23 +1023,25 @@ static void render_surface_tree(
         float scale_x,
         float scale_y,
         const struct rounded_rect *clip,
-        float brightness
+        float brightness,
+        float offset_x,
+        float offset_y
     ) {
 	if (!surface) return;
 
 	if (surface->has_content) {
-		render_surface(display, surface, x, y, scale_x, scale_y, clip, brightness);
+		render_surface(display, surface, x, y, scale_x, scale_y, clip, brightness, offset_x, offset_y);
 	}
 
 	owl_surface *child;
 	wl_list_for_each_reverse(child, &surface->children, child_link) {
 		render_surface_tree(display, child, x + child->sub_x * scale_x,
-		                    y + child->sub_y * scale_y, scale_x, scale_y, clip, brightness);
+		                    y + child->sub_y * scale_y, scale_x, scale_y, clip, brightness, offset_x, offset_y);
 	}
 }
 
 void owl_render_surface_tree(owl_display *display, owl_surface *surface, int x, int y) {
-	render_surface_tree(display, surface, x, y, 1, 1, NULL, 1);
+	render_surface_tree(display, surface, x, y, 1, 1, NULL, 1, 0, 0);
 }
 
 void owl_render_builtin_cursor(owl_display *display, int x, int y) {
@@ -1089,7 +1100,7 @@ void owl_render_builtin_cursor(owl_display *display, int x, int y) {
 
 static struct rounded_rect window_clip(owl_box box, float radius);
 static void render_box_shadow(const struct rounded_rect *clip, int radius, float opacity);
-static bool blur_bounds(owl_box box, owl_output *output, GLint bounds[4]);
+static bool output_pixel_bounds(owl_box box, owl_output *output, GLint bounds[4]);
 static void draw_blur_region(owl_output *output, const struct owl_blur_buffers *buffers,
                              const GLint bounds[4], const struct rounded_rect *clip);
 
@@ -1114,9 +1125,9 @@ static bool render_layer_surfaces(owl_display *display, owl_output *output, owl_
             const struct rounded_rect *clip = rect.radius > 0 && init_rounded_shader() ? &rect : NULL;
             render_box_shadow(&rect, ls->shadow_radius, ls->shadow_opacity);
             GLint bounds[4];
-            if (ls->blur_background && blur && blur_bounds(box, output, bounds))
+            if (ls->blur_background && blur && output_pixel_bounds(box, output, bounds))
                 draw_blur_region(output, blur, bounds, clip);
-            render_surface_tree(display, ls->surface, x, y, 1, 1, clip, 1);
+            render_surface_tree(display, ls->surface, x, y, 1, 1, clip, 1, 0, 0);
         }
         rendered = true;
     }
@@ -1177,6 +1188,15 @@ owl_box owl_window_get_visible_box(owl_window *window) {
     return box;
 }
 
+bool owl_window_contains(owl_window *window, double x, double y) {
+    if (window->tiled && window->animation.active &&
+        (x < window->x || y < window->y ||
+         x >= window->x + (double)window->width || y >= window->y + (double)window->height))
+        return false;
+    owl_box box = owl_window_get_visible_box(window);
+    return x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height;
+}
+
 void owl_window_stop_animation(owl_window *window) {
     window->animation.active = false;
     window->animation.opening = false;
@@ -1186,12 +1206,37 @@ void owl_window_stop_animation(owl_window *window) {
 void owl_window_animate_layout(owl_window *window) {
     if (window->display->animation_duration_ms <= 0 || !window->animation.painted_valid ||
         window->animation.opening || window->resizing ||
+        (window->tiled && window->animation.active && window->animation.entering) ||
         window->block_out_from != OWL_BLOCK_OUT_NONE) return;
+    window->animation.neighbor_dx = window->animation.neighbor_dy = 0;
     window->animation.entering = false;
     window->animation.from = window->animation.painted;
     window->animation.from_radius = window->animation.painted_radius;
     window->animation.active = true;
     window->animation.started = false;
+}
+
+void owl_window_animate_neighbor(owl_window *window, const owl_window *entry) {
+    if (!window->tiled || window->resizing || window->animation.opening ||
+        (window->animation.active && window->animation.entering) ||
+        window->block_out_from != OWL_BLOCK_OUT_NONE || window->display->animation_duration_ms <= 0)
+        return;
+
+    int dx = 0, dy = 0;
+    if (window->x == entry->x && window->y != entry->y)
+        dy = window->y < entry->y ? -1 : 1;
+    else if (window->y < entry->y + entry->height && entry->y < window->y + window->height &&
+             window->x != entry->x)
+        dx = window->x < entry->x ? -1 : 1;
+    else
+        return;
+
+    window->animation.neighbor_dx = dx;
+    window->animation.neighbor_dy = dy;
+    window->animation.from = window_target_box(window);
+    window->animation.entering = false;
+    window->animation.started = false;
+    window->animation.active = true;
 }
 
 static owl_box window_paint_box(owl_window *window) {
@@ -1286,9 +1331,15 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
             !(window->animation.active && box_on_output(window->animation.from, output))) continue;
 
         float radius = window_corner_radius(window, target);
+        float opacity = 1;
         if (window->animation.opening && !window->fullscreen) {
+            window->animation.neighbor_dx = window->animation.neighbor_dy = 0;
             window->animation.entering = true;
-            window->animation.from = scale_box(target, 1 - window_scale_delta(target));
+            if (window->tiled) {
+                window->animation.from = target;
+            } else {
+                window->animation.from = scale_box(target, 1 - window_scale_delta(target));
+            }
             window->animation.from_radius = radius;
             window->animation.active = true;
             window->animation.started = false;
@@ -1300,28 +1351,60 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
             window->animation.active = false;
         }
         if (window->animation.active) {
+            owl_box from = window->animation.from;
+            // The tile's committed buffer already has its destination size.
+            // Animate position without stretching that buffer to the old tile.
+            bool neighbor = window->animation.neighbor_dx || window->animation.neighbor_dy;
+            if (neighbor) {
+                from = target;
+            } else if (window->tiled) {
+                if (window->animation.entering) {
+                    from = target;
+                    from.y += fminf(20, target.height * 0.10f);
+                } else {
+                    float max_x = fminf(64, target.width * 0.20f);
+                    float max_y = fminf(64, target.height * 0.20f);
+                    from.x = target.x + fminf(max_x, fmaxf(-max_x, from.x - target.x));
+                    from.y = target.y + fminf(max_y, fmaxf(-max_y, from.y - target.y));
+                }
+                from.width = target.width;
+                from.height = target.height;
+            }
             if (!window->animation.started) {
-                window->animation.duration_ms = window->animation.entering ? display->animation_duration_ms :
+                window->animation.duration_ms = (window->animation.entering || neighbor) ? display->animation_duration_ms :
                     layout_duration(window->animation.from, target, display->animation_duration_ms);
                 window->animation.start_ms = now;
                 window->animation.started = true;
             }
             float phase = fminf((float)(now - window->animation.start_ms) /
                                 window->animation.duration_ms, 1);
-            float t = window->animation.entering ? ease_out(phase) : smoothstep(phase);
-            owl_box from = window->animation.from;
+            float t = window->animation.entering && !window->tiled ? ease_out(phase) : smoothstep(phase);
+            if (window->tiled && window->animation.entering)
+                opacity = 0.8f + 0.2f * t;
             float from_radius = window->animation.from_radius;
-            radius = from_radius + (radius - from_radius) * t;
+            if (!neighbor) radius = from_radius + (radius - from_radius) * t;
             window->animation.active = phase < 1;
             target = (owl_box){
                 from.x + (target.x - from.x) * t, from.y + (target.y - from.y) * t,
                 from.width + (target.width - from.width) * t,
                 from.height + (target.height - from.height) * t,
             };
+            if (neighbor) {
+                // One smooth push and release. Extend past the fixed clip on the
+                // far side so the tile stays covered throughout the response.
+                float pulse = 4 * t * (1 - t);
+                float dx = window->animation.neighbor_dx * fminf(5, target.width * 0.015f) * pulse;
+                float dy = window->animation.neighbor_dy * fminf(5, target.height * 0.015f) * pulse;
+                target.x += fminf(dx, 0);
+                target.y += fminf(dy, 0);
+                target.width += fabsf(dx);
+                target.height += fabsf(dy);
+            }
             active |= window->animation.active;
         }
         window->animation.painted = target;
         window->animation.painted_radius = radius;
+        window->animation.painted_opacity = opacity;
         window->animation.painted_valid = true;
     }
     return active;
@@ -1342,9 +1425,19 @@ static struct rounded_rect window_clip(owl_box box, float radius) {
 }
 
 static bool window_rounded_rect(owl_window *window, owl_box box, struct rounded_rect *rect) {
+    if (window->animation.active && (window->animation.neighbor_dx || window->animation.neighbor_dy))
+        box = window_target_box(window);
     float radius = window_paint_radius(window, box);
     if (radius <= 0 || !init_rounded_shader()) return false;
-    *rect = window_clip(box, radius);
+    // Snap the footprint once at the destination so rounded edges follow the texture.
+    owl_box anchor = box;
+    if (window->tiled && window->animation.active) {
+        anchor.x = window->x;
+        anchor.y = window->y;
+    }
+    *rect = window_clip(anchor, radius);
+    rect->x += box.x - anchor.x;
+    rect->y += box.y - anchor.y;
     return rect->radius > 0;
 }
 
@@ -1376,7 +1469,9 @@ static void render_window_shadow(owl_window *window) {
 void owl_render_window_border(owl_window *window, int width, const float color[4]) {
     window->animation.border_width = width;
     if (width <= 0) return;
-    owl_box box = window_paint_box(window);
+    owl_box box = window->tiled && window->animation.active
+        ? (owl_box){window->x, window->y, window->width, window->height}
+        : window_paint_box(window);
 
     struct rounded_rect clip;
     if (window_rounded_rect(window, box, &clip)) {
@@ -1404,9 +1499,17 @@ static float window_brightness(const owl_window *window) {
     return 1 - window->display->inactive_dim;
 }
 
-static void render_window_content(owl_display *display, owl_window *window) {
+static void render_window_content(owl_display *display, owl_window *window, owl_output *output) {
     int width, height;
     if (!owl_window_get_rendered_size(window, &width, &height)) return;
+    bool clip_tile = output && window->tiled && window->animation.active;
+    if (clip_tile) {
+        GLint bounds[4];
+        owl_box tile = {window->x, window->y, window->width, window->height};
+        if (!output_pixel_bounds(tile, output, bounds)) return;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(bounds[0], output->pixel_height - bounds[1] - bounds[3], bounds[2], bounds[3]);
+    }
     owl_box box = window_paint_box(window);
     struct rounded_rect rect;
     const struct rounded_rect *clip = NULL;
@@ -1414,9 +1517,20 @@ static void render_window_content(owl_display *display, owl_window *window) {
         clip = &rect;
     }
     float scale_x = box.width / width, scale_y = box.height / height;
-    render_surface_tree(display, window->surface, box.x - window->geometry_x * scale_x,
-                        box.y - window->geometry_y * scale_y, scale_x, scale_y, clip,
-                        window_brightness(window));
+    float opacity = window->animation.active ? window->animation.painted_opacity : 1;
+    if (opacity < 1) {
+        glUseProgram(clip ? rounded_shader.program : shader_program);
+        glUniform1f(clip ? rounded_shader.opacity : uniform_opacity, opacity);
+    }
+    // Keep the entire tiled surface tree on one subpixel trajectory. Snapping
+    // each moving edge separately makes slow motion stall and changes widths.
+    float anchor_x = window->tiled && window->animation.active ? window->x : box.x;
+    float anchor_y = window->tiled && window->animation.active ? window->y : box.y;
+    render_surface_tree(display, window->surface, anchor_x - window->geometry_x * scale_x,
+                        anchor_y - window->geometry_y * scale_y, scale_x, scale_y, clip,
+                        window_brightness(window), box.x - anchor_x, box.y - anchor_y);
+    if (opacity < 1) glUniform1f(clip ? rounded_shader.opacity : uniform_opacity, 1);
+    if (clip_tile) glDisable(GL_SCISSOR_TEST);
 }
 
 #define OWL_CLOSE_SNAPSHOT_PIXELS (8u * 1024u * 1024u)
@@ -1492,7 +1606,7 @@ void owl_render_animate_close(owl_window *window) {
         window->animation.active = true;
         render_window_shadow(window);
         if (display->render_callback) display->render_callback(display, window, display->render_callback_data);
-        render_window_content(display, window);
+        render_window_content(display, window, NULL);
         window->animation.active = was_active;
         window->animation.painted_valid = false;
     }
@@ -1544,7 +1658,7 @@ static bool window_ready_to_render(owl_window *window) {
            window->surface && window->surface->has_content && window->surface->texture_id;
 }
 
-static bool blur_bounds(owl_box box, owl_output *output, GLint bounds[4]) {
+static bool output_pixel_bounds(owl_box box, owl_output *output, GLint bounds[4]) {
     float scale_x = (float)output->pixel_width / output->width;
     float scale_y = (float)output->pixel_height / output->height;
     float x = snap_to_pixel(box.x - output->x);
@@ -1565,8 +1679,19 @@ static bool blur_bounds(owl_box box, owl_output *output, GLint bounds[4]) {
 }
 
 static bool window_blur_bounds(owl_window *window, owl_output *output, GLint bounds[4]) {
-    return window->blur_background && !window->fullscreen && window_on_output(window, output) &&
-           window_ready_to_render(window) && blur_bounds(window_paint_box(window), output, bounds);
+    if (!window->blur_background || window->fullscreen || !window_on_output(window, output) ||
+        !window_ready_to_render(window)) return false;
+    owl_box box = window_paint_box(window);
+    if (window->tiled && window->animation.active) {
+        owl_box tile = {window->x, window->y, window->width, window->height};
+        float right = fminf(box.x + box.width, tile.x + tile.width);
+        float bottom = fminf(box.y + box.height, tile.y + tile.height);
+        box.x = fmaxf(box.x, tile.x);
+        box.y = fmaxf(box.y, tile.y);
+        box.width = right - box.x;
+        box.height = bottom - box.y;
+    }
+    return output_pixel_bounds(box, output, bounds);
 }
 
 static struct owl_blur_buffers *prepare_blur_buffers(owl_output *output) {
@@ -1753,7 +1878,7 @@ static void render_windows(owl_display *display, owl_output *output, bool fullsc
         if (should_block_out(display->current_render_target, window->block_out_from)) {
             render_blocked_window(window);
         } else {
-            render_window_content(display, window);
+            render_window_content(display, window, output);
         }
     }
 }
@@ -1777,7 +1902,7 @@ static void render_popups(owl_display *display, owl_output *output) {
             render_surface_tree(display, popup->window->surface,
                                 x - popup->window->geometry_x,
                                 y - popup->window->geometry_y, 1, 1, NULL,
-                                window_brightness(root));
+                                window_brightness(root), 0, 0);
         }
     }
 }
@@ -1899,7 +2024,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
                     if (should_block_out(display->current_render_target, sc_window->block_out_from)) {
                         render_blocked_window(sc_window);
                     } else {
-                        render_window_content(display, sc_window);
+                        render_window_content(display, sc_window, output);
                     }
                 }
             }
@@ -1924,7 +2049,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
             wl_list_for_each_reverse(sc_window, &display->windows, link) {
                 if (window_ready_to_render(sc_window) &&
                     window_on_output(sc_window, output)) {
-                    render_window_content(display, sc_window);
+                    render_window_content(display, sc_window, output);
                 }
             }
 

@@ -313,8 +313,15 @@ static void place_for_layout(owl_window *window, int x, int y, int width, int he
 	bool moved = x != window->x || y != window->y;
 	owl_window_move(window, x, y);
 	owl_window_resize(window, width, height);
-	if (wait_for_resize && resized) owl_window_wait_for_resize(window);
-	if (wait_for_resize && (moved || resized)) owl_window_animate_layout(window);
+	if (!wait_for_resize) return;
+	if (resized) owl_window_wait_for_resize(window);
+	// Sliding a resized buffer inside its new tile exposes a strip of wallpaper
+	// in every moving row. Present those rows together at their final positions.
+	if (window->tiled && resized) {
+		if (window->animation.active) owl_window_stop_animation(window);
+	} else if (moved || resized) {
+		owl_window_animate_layout(window);
+	}
 }
 
 static void arrange_scroll(
@@ -683,8 +690,11 @@ static bool set_output_tagset(oxwc_server *server, oxwc_output_state *state, uns
 	else focus_first_visible(server);
 	arrange_layout(server, true);
 	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-		if (t->output == state->output && is_visible(t))
-			owl_window_stop_animation(t->window);
+		if (t->output != state->output || !is_visible(t)) continue;
+		owl_window_stop_animation(t->window);
+		// An activation-only configure can redraw client decorations at the same size.
+		if (t->window->focused && !(t->tags & state->prev_tagset))
+			owl_window_wait_for_configure(t->window);
 	}
 	broadcast_layout(server);
 	return true;
@@ -1106,6 +1116,13 @@ static oxwc_window_rule *find_window_rule(oxwc_server *server, owl_window *windo
 	return NULL;
 }
 
+static void animate_entry_neighbor(oxwc_toplevel *entry, bool previous) {
+	oxwc_toplevel *neighbor = previous ? entry->prev : entry->next;
+	while (neighbor && !is_tiled_on(neighbor, entry->output))
+		neighbor = previous ? neighbor->prev : neighbor->next;
+	if (neighbor) owl_window_animate_neighbor(neighbor->window, entry->window);
+}
+
 static void on_window_create(owl_display *display, owl_window *window, void *data) {
 	oxwc_server *server = data;
 	oxwc_toplevel *toplevel = toplevel_create(server, window);
@@ -1142,6 +1159,11 @@ static void on_window_create(owl_display *display, owl_window *window, void *dat
 		toplevel_focus(toplevel);
 	}
 	arrange_layout(server, true);
+	if (server->config.animation_duration_ms > 0 && is_tiled(toplevel) &&
+	    !(rule && rule->fullscreen) && !visible_fullscreen_on(server, toplevel->output)) {
+		animate_entry_neighbor(toplevel, true);
+		animate_entry_neighbor(toplevel, false);
+	}
 	update_workspace_clients(server);
 
 	if (rule && rule->fullscreen) {
@@ -1966,8 +1988,7 @@ void toplevel_focus(oxwc_toplevel *toplevel) {
 }
 
 static bool toplevel_contains(oxwc_toplevel *toplevel, int x, int y) {
-	owl_box box = owl_window_get_visible_box(toplevel->window);
-	return x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height;
+	return owl_window_contains(toplevel->window, x, y);
 }
 
 /**

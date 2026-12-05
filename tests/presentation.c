@@ -134,7 +134,8 @@ int main(void) {
 	// The renderer must leave a commit pending while it holds the previous frame.
 	owl_window window = {
 		.display = &server, .surface = surface, .output = output,
-		.width = 100, .height = 100, .mapped = true,
+		.width = 100, .height = 100, .geometry_width = 100, .geometry_height = 100,
+		.mapped = true, .configure_sent = true, .pending_serial = 2,
 	};
 	wl_list_insert(&server.windows, &window.link);
 	other.x = output->width;
@@ -153,15 +154,26 @@ int main(void) {
 	owl_update_surface_outputs(&server);
 	assert(surface->output == output && surface->sent_scale == output->scale);
 	server.outputs[--server.output_count] = NULL;
-	window.resize_output = output;
-	output->layout_waiting = 1;
+	owl_window_wait_for_configure(&window);
+	assert(window.resize_output == output && output->layout_waiting == 1);
 	output->current_bo = (struct gbm_bo *)output;
 	owl_render_frame(&server, output);
 	exchange(&server, client);
 	assert(!replaced.discarded && !replaced.presented);
 	assert(wl_list_empty(&output->presentation_feedback));
 	output->current_bo = NULL;
-	output->layout_waiting = 0;
+	window.configure_ack_pending = true;
+	window.acked_serial = 1;
+	wl_surface_commit(client_surface);
+	exchange(&server, client);
+	assert(output->layout_waiting == 1);
+	window.configure_ack_pending = true;
+	window.acked_serial = 2;
+	wl_surface_commit(client_surface);
+	exchange(&server, client);
+	assert(!window.resize_output && !output->layout_waiting && output->frame_requested);
+	owl_window_wait_for_configure(&window);
+	assert(!output->layout_waiting);
 	wl_list_remove(&window.link);
 
 	request_feedback(&globals, client_surface, &shown);
