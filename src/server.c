@@ -336,7 +336,8 @@ static bool scroll_place(oxwc_server *server, oxwc_output_state *state, double o
 	return true;
 }
 
-static void scroll_to(oxwc_server *server, oxwc_output_state *state, double target, double velocity) {
+static void scroll_to(oxwc_server *server, oxwc_output_state *state, double target, double velocity,
+                      bool gesture) {
 	target = scroll_clamp(state, target);
 	int duration = server->config.animation_duration_ms;
 	if (state->scroll_anim.active && state->scroll_anim.to == target && duration > 0) return;
@@ -352,12 +353,18 @@ static void scroll_to(oxwc_server *server, oxwc_output_state *state, double targ
 		// A cubic with zero final velocity is monotonic when its starting
 		// velocity points toward the target and is at most three times the mean.
 		double distance = target - state->scroll_offset;
+		if (gesture) {
+			// Short corrections should settle sooner than a full-column swipe.
+			double travel = fmin(1.0, 2 * fabs(distance) / state->scroll_area.w);
+			duration = (int)ceil(duration * (0.55 + 0.45 * travel));
+		}
 		double max_speed = 3 * fabs(distance) / duration;
 		double initial_velocity = velocity * distance > 0
 			? copysign(fmin(fabs(velocity), max_speed), distance) : 0;
 		state->scroll_anim = (oxwc_scroll_anim){
 			.active = true, .from = state->scroll_offset, .to = target,
 			.initial_velocity = initial_velocity, .velocity = initial_velocity,
+			.duration_ms = duration, .start_time_ms = gesture ? get_time_ms() : 0,
 		};
 	}
 	owl_output_request_frame(state->output);
@@ -375,7 +382,7 @@ static bool on_output_frame(owl_output *output, void *data) {
 	if (anim->active) {
 		uint64_t now = get_time_ms();
 		if (!anim->start_time_ms) anim->start_time_ms = now;
-		int duration = server->config.animation_duration_ms;
+		int duration = server->config.animation_duration_ms > 0 ? anim->duration_ms : 0;
 		double t = duration > 0 ? fmin(1, (now - anim->start_time_ms) / (double)duration) : 1;
 		double remaining = 1 - t;
 		double distance = anim->to - anim->from;
@@ -481,7 +488,7 @@ static void arrange_scroll(
 		place_for_layout(t->window, view.x + t->scroll_x - viewport,
 		                 view.y + top + t->scroll_row * gap, t->scroll_width, bottom - top, update);
 	}
-	if (animate) scroll_to(server, state, target, 0);
+	if (animate) scroll_to(server, state, target, 0, false);
 }
 
 /**
@@ -923,7 +930,8 @@ static void focus_adjacent(oxwc_server *server, oxwc_toplevel *previous, oxwc_to
 	state->scroll_focus_id = target->ipc_id;
 	if (!same_scroll_column(previous, target) || !state->scroll_anim.active) {
 		double velocity = state->scroll_anim.active ? state->scroll_anim.velocity : 0;
-		scroll_to(server, state, scroll_target(server, state, target, previous, state->scroll_offset), velocity);
+		scroll_to(server, state, scroll_target(server, state, target, previous, state->scroll_offset),
+		          velocity, false);
 	}
 }
 
@@ -1677,14 +1685,18 @@ static void on_render_window(owl_display *display, owl_window *window, void *dat
 static void on_gesture_begin(owl_display *display, owl_gesture *gesture, void *data) {
 	oxwc_server *server = data;
 	oxwc_output_state *state = get_active_state(server);
-	if (gesture->fingers != 3 || !state || state->scroll_min == state->scroll_max ||
-	    state->scroll_width <= state->scroll_area.w || owl_display_is_locked(display)) return;
+	if (gesture->fingers != 3 || !state || !state->scroll_width ||
+	    owl_display_is_locked(display)) return;
 
 	if (server->gesture_output) return;
+	oxwc_toplevel *column = scroll_column_by_id(server, state->output, state->scroll_focus_id);
+	if (!column || state->scroll_width <= column->scroll_width) return;
 	server->gesture_output = state->output;
 	state->gesture_active = true;
 	state->gesture_horizontal = false;
 	state->gesture_dx = state->gesture_dy = 0;
+	state->gesture_travel = state->gesture_min_travel = state->gesture_max_travel = 0;
+	state->gesture_begin_ms = gesture->time_ms;
 }
 
 static void on_gesture_update(owl_display *display, owl_gesture *gesture, void *data) {
@@ -1696,19 +1708,21 @@ static void on_gesture_update(owl_display *display, owl_gesture *gesture, void *
 	if (!state->gesture_horizontal) {
 		state->gesture_dx += gesture->dx;
 		state->gesture_dy += gesture->dy;
-		if (fmax(fabs(state->gesture_dx), fabs(state->gesture_dy)) < 3) return;
-		if (fabs(state->gesture_dx) < fabs(state->gesture_dy)) {
-			state->gesture_active = false;
-			return;
-		}
+		double horizontal = fabs(state->gesture_dx);
+		double vertical = fabs(state->gesture_dy);
+		if (horizontal < 1 || horizontal < vertical) return;
 		anim_stop(state);
 		server->scroll_warp_output = NULL;
 		state->gesture_horizontal = true;
 		state->gesture_start_offset = state->gesture_offset = state->scroll_offset;
 		state->gesture_start_focused = scroll_column_by_id(server, state->output, state->scroll_focus_id);
-		state->gesture_history_len = 0;
+		state->gesture_history_len = 1;
+		state->gesture_history[0] = (oxwc_gesture_event){.timestamp_ms = state->gesture_begin_ms};
 		delta = state->gesture_dx * 2.0;
 	}
+	state->gesture_travel += delta;
+	state->gesture_min_travel = fmin(state->gesture_min_travel, state->gesture_travel);
+	state->gesture_max_travel = fmax(state->gesture_max_travel, state->gesture_travel);
 	double previous = state->gesture_offset;
 	state->gesture_offset = scroll_clamp(state, previous + delta);
 	if (state->gesture_history_len == OXWC_GESTURE_HISTORY_SIZE) {
@@ -1726,16 +1740,18 @@ static void on_gesture_update(owl_display *display, owl_gesture *gesture, void *
 }
 
 static double calculate_gesture_velocity(const oxwc_output_state *state, uint64_t now) {
-	uint64_t first = 0, last = 0;
 	double distance = 0;
-	for (int i = 0; i < state->gesture_history_len; i++) {
+	uint64_t first = now;
+	for (int i = state->gesture_history_len - 1; i > 0; i--) {
 		const oxwc_gesture_event *event = &state->gesture_history[i];
-		if (now - event->timestamp_ms > OXWC_GESTURE_HISTORY_MS) continue;
-		if (first) distance += event->dx;
-		else first = event->timestamp_ms;
-		last = event->timestamp_ms;
+		uint64_t previous = state->gesture_history[i - 1].timestamp_ms;
+		if (previous > now || now - previous > OXWC_GESTURE_HISTORY_MS) break;
+		// A reversal starts a new run of motion. Ignore the earlier direction.
+		if (distance * event->dx < 0) break;
+		distance += event->dx;
+		first = previous;
 	}
-	return last > first && now >= last ? distance / (double)(now - first) : 0;
+	return now > first ? distance / (double)(now - first) : 0;
 }
 
 static void on_gesture_end(owl_display *display, owl_gesture *gesture, void *data) {
@@ -1751,7 +1767,7 @@ static void on_gesture_end(owl_display *display, owl_gesture *gesture, void *dat
 	state->gesture_start_focused = NULL;
 	if (previous && !is_tiled_on(previous, state->output)) previous = NULL;
 	if (gesture->cancelled) {
-		scroll_to(server, state, start, 0);
+		scroll_to(server, state, start, 0, true);
 		return;
 	}
 
@@ -1777,6 +1793,19 @@ static void on_gesture_end(owl_display *display, owl_gesture *gesture, void *dat
 		}
 	}
 	if (!best) return;
+	// A deliberate short swipe should advance even when the nearest snap
+	// is the starting column or both columns share the same scroll offset.
+	double travel = state->gesture_travel;
+	double backtrack = travel < 0 ? travel - state->gesture_min_travel : state->gesture_max_travel - travel;
+	bool intentional = fabs(travel) >= 8 && backtrack < fmax(8, fabs(travel) / 3);
+	if (previous && same_scroll_column(best, previous) && intentional) {
+		oxwc_toplevel *neighbor = neighboring_column(server, previous, travel < 0 ? -1 : 1, false);
+		if (neighbor) {
+			best = neighbor;
+			best_target = scroll_target(server, state, best, previous, start);
+		}
+	}
+
 	if (previous)
 		best = same_scroll_column(best, previous) ? previous : scroll_nearest_row(best, previous);
 
@@ -1787,7 +1816,9 @@ static void on_gesture_end(owl_display *display, owl_gesture *gesture, void *dat
 		owl_output_request_frame(state->output);
 	}
 	state->scroll_focus_id = best->ipc_id;
-	scroll_to(server, state, best_target, velocity);
+	// The last input batch may have arrived after the last painted frame.
+	if (scroll_place(server, state, state->gesture_offset)) owl_output_request_frame(state->output);
+	scroll_to(server, state, best_target, velocity, true);
 }
 
 static oxwc_output_config *find_output_config(oxwc_server *server, const char *name) {

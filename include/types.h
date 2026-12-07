@@ -8,7 +8,7 @@
 #include "config.h"
 
 #define OXWC_GESTURE_HISTORY_SIZE 32
-#define OXWC_GESTURE_HISTORY_MS 150
+#define OXWC_GESTURE_HISTORY_MS 75
 
 typedef struct {
 	double dx;
@@ -54,6 +54,7 @@ typedef struct {
 	double to;
 	double initial_velocity, velocity;
 	uint64_t start_time_ms;
+	int duration_ms;
 } oxwc_scroll_anim;
 
 #define OXWC_MAX_OUTPUTS 8
@@ -84,7 +85,9 @@ typedef struct {
 	double gesture_start_offset;
 	oxwc_toplevel *gesture_start_focused;
 	double gesture_offset;
+	double gesture_travel, gesture_min_travel, gesture_max_travel;
 	double gesture_dx, gesture_dy;
+	uint64_t gesture_begin_ms;
 	bool gesture_horizontal;
 	oxwc_gesture_event gesture_history[OXWC_GESTURE_HISTORY_SIZE];
 	int gesture_history_len;
