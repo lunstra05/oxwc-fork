@@ -2071,10 +2071,36 @@ static oxwc_output_state *ipc_output_by_name(oxwc_server *server, const char *na
 	return NULL;
 }
 
+static bool parse_ipc_output_mode(const char *mode, int *width, int *height, int *refresh) {
+	char *end;
+	if (*mode < '0' || *mode > '9') return false;
+	long w = strtol(mode, &end, 10);
+	if (w < 1 || w > UINT16_MAX || *end != 'x') return false;
+
+	const char *size = end + 1;
+	if (*size < '0' || *size > '9') return false;
+	long h = strtol(size, &end, 10);
+	if (h < 1 || h > UINT16_MAX) return false;
+
+	*refresh = 0;
+	if (*end == '@') {
+		const char *rate = end + 1;
+		if (strspn(rate, "0123456789.") != strlen(rate)) return false;
+		double mhz = strtod(rate, &end) * 1000;
+		if (mhz < 1 || mhz > INT_MAX) return false;
+		*refresh = (int)lround(mhz);
+	}
+	if (*end) return false;
+
+	*width = (int)w;
+	*height = (int)h;
+	return true;
+}
+
 const char *server_ipc_control(oxwc_server *server, const char *action, char *const args[], int count) {
 	enum {
 		FOCUS_WINDOW, CLOSE_WINDOW, MOVE_WINDOW, SET_FULLSCREEN, SET_FLOATING,
-		FOCUS_OUTPUT, ACTIVATE_WORKSPACE, TOGGLE_WORKSPACE, SET_LAYOUT, SET_POWER,
+		FOCUS_OUTPUT, ACTIVATE_WORKSPACE, TOGGLE_WORKSPACE, SET_LAYOUT, SET_POWER, SET_OUTPUT_MODE,
 	};
 	static const struct { const char *name; int arguments; int operation; } controls[] = {
 		{"focus-window", 1, FOCUS_WINDOW},
@@ -2087,6 +2113,7 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 		{"toggle-workspace", 2, TOGGLE_WORKSPACE},
 		{"set-layout", 2, SET_LAYOUT},
 		{"set-output-power", 2, SET_POWER},
+		{"set-output-mode", 2, SET_OUTPUT_MODE},
 	};
 	int operation = -1;
 	for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
@@ -2180,6 +2207,21 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 		arrange_output_layout(server, state->output, true, true);
 		server_broadcast_outputs(server);
 		broadcast_layout(server);
+		break;
+	}
+	case SET_OUTPUT_MODE: {
+		int width, height, refresh;
+		if (!parse_ipc_output_mode(args[1], &width, &height, &refresh))
+			return "expected WIDTHxHEIGHT[@HZ]";
+		owl_output *output = state->output;
+		if (owl_output_is_powered_off(output)) return "output is powered off";
+		int old_width = output->width, old_height = output->height;
+		if (!owl_output_set_mode(output, width, height, refresh))
+			return "could not set output mode";
+		if (output->width != old_width || output->height != old_height) {
+			anim_stop(state);
+			arrange_output_layout(server, output, true, true);
+		}
 		break;
 	}
 	case SET_POWER:

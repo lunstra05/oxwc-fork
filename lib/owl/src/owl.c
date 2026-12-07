@@ -4220,40 +4220,41 @@ bool owl_output_set_mode(
 		return true;
 	}
 
+	struct gbm_surface *gbm = gbm_surface_create(display->gbm_device,
+		best_mode->hdisplay, best_mode->vdisplay,
+		GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	if (!gbm) {
+		drmModeFreeConnector(connector);
+		return false;
+	}
+
+	EGLSurface egl = eglCreateWindowSurface(display->egl_display, display->egl_config,
+		(EGLNativeWindowType)gbm, NULL);
+	if (egl == EGL_NO_SURFACE) {
+		gbm_surface_destroy(gbm);
+		drmModeFreeConnector(connector);
+		return false;
+	}
+
+	if (output->egl_surface && eglGetCurrentSurface(EGL_DRAW) == output->egl_surface &&
+	    !eglMakeCurrent(display->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, display->egl_context)) {
+		eglDestroySurface(display->egl_display, egl);
+		gbm_surface_destroy(gbm);
+		drmModeFreeConnector(connector);
+		return false;
+	}
+
 	owl_output_drop_buffers(output);
-	if (output->egl_surface) {
-		eglDestroySurface(display->egl_display, output->egl_surface);
-		output->egl_surface = NULL;
-	}
-	if (output->gbm_surface) {
-		gbm_surface_destroy(output->gbm_surface);
-		output->gbm_surface = NULL;
-	}
+	if (output->egl_surface) eglDestroySurface(display->egl_display, output->egl_surface);
+	if (output->gbm_surface) gbm_surface_destroy(output->gbm_surface);
+	output->egl_surface = egl;
+	output->gbm_surface = gbm;
 
 	memcpy(output->drm_mode, best_mode, sizeof(drmModeModeInfo));
 	output->pixel_width = best_mode->hdisplay;
 	output->pixel_height = best_mode->vdisplay;
 	output->width = (int)lroundf(output->pixel_width / output->scale);
 	output->height = (int)lroundf(output->pixel_height / output->scale);
-
-	output->gbm_surface = gbm_surface_create(display->gbm_device,
-		output->pixel_width, output->pixel_height,
-		GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
-
-	if (!output->gbm_surface) {
-		drmModeFreeConnector(connector);
-		return false;
-	}
-
-	output->egl_surface = eglCreateWindowSurface(display->egl_display, display->egl_config,
-		(EGLNativeWindowType)output->gbm_surface, NULL);
-
-	if (output->egl_surface == EGL_NO_SURFACE) {
-		gbm_surface_destroy(output->gbm_surface);
-		output->gbm_surface = NULL;
-		drmModeFreeConnector(connector);
-		return false;
-	}
 
 	drmModeSetCrtc(display->drm_fd, output->drm_crtc_id, -1, 0, 0,
 	               &output->drm_connector_id, 1, best_mode);

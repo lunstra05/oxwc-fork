@@ -81,6 +81,11 @@ session-local ID from the snapshot.
 | `toggle-workspace OUTPUT WORKSPACE` | Add or remove a workspace from the output's selection |
 | `set-layout OUTPUT scrolling\|tiling` | Change the layout for selected workspaces on that output |
 | `set-output-power OUTPUT on\|off` | Change the named output's power state |
+| `set-output-mode OUTPUT WIDTHxHEIGHT[@HZ]` | Change the named output's resolution and optional refresh rate |
+
+Mode changes apply to the running session. A reload reapplies any mode set in
+the Lua config. Omitting the refresh rate selects the highest available rate
+for that resolution. Providing one selects the nearest available rate.
 
 A close result acknowledges the request. Wait for a snapshot without that
 window ID to confirm that the app closed it. Controls are unavailable while the
@@ -93,6 +98,7 @@ oxwc-msg watch-output eDP-1
 oxwc-msg watch-output eDP-1 windows
 oxwc-msg control activate-workspace eDP-1 2
 oxwc-msg control focus-window 12
+oxwc-msg control set-output-mode eDP-1 1920x1200@60
 ```
 
 The legacy `layout`, `outputs`, `windows`, `keybinds`, `reload`, `subscribe`,

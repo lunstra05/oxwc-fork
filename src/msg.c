@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) {
 		fprintf(stderr, "usage: oxwc-msg <command> [args...]\n"
 		                "JSON: get-version, get-state, watch, get-keybinds, control <action> [args...]\n"
+		                "      control set-output-mode OUTPUT WIDTHxHEIGHT[@HZ]\n"
 		                "      get-output <name> [summary|windows|geometry], watch-output <name> [summary|windows|geometry]\n"
 		                "legacy: layout, outputs, windows, keybinds, reload, subscribe, dispatch <action> [arg]\n");
 		return 1;
