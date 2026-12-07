@@ -82,7 +82,7 @@ typedef struct {
 	oxwc_toplevel *focused;
 	oxwc_scroll_anim scroll_anim;
 	bool gesture_active;
-	double gesture_start_offset;
+	double gesture_start_offset, gesture_cancel_offset;
 	oxwc_toplevel *gesture_start_focused;
 	double gesture_offset;
 	double gesture_travel, gesture_min_travel, gesture_max_travel;

@@ -490,12 +490,32 @@ static bool frame_callbacks_hidden(owl_surface *surface) {
 	return window && window->mapped && window->hidden;
 }
 
+static void window_unfocus(owl_window *window) {
+	if (!window->focused) return;
+	window->focused = false;
+	owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_UNFOCUS, window);
+	owl_xdg_toplevel_send_configure(window, window->width, window->height);
+	owl_foreign_toplevel_update_state(window->display, window);
+}
+
 void owl_window_set_hidden(owl_window *window, bool hidden) {
 	if (hidden == window->hidden) return;
 	window->hidden = hidden;
+	owl_display *display = window->display;
+	if (hidden) {
+		window_unfocus(window);
+		if (display->popup_grab && owl_popup_root_window(display->popup_grab) == window)
+			owl_popup_dismiss_grab(display);
+		owl_surface *focus = display->keyboard_focus;
+		while (focus && focus->parent) focus = focus->parent;
+		owl_window *focused = focus ? focus->window : NULL;
+		if (focused && focused->popup) focused = owl_popup_root_window(focused->popup);
+		if ((focus && focus == window->surface) || focused == window)
+			owl_seat_set_keyboard_focus(display, NULL);
+	}
 	// Headless outputs have no repaint to release deferred callbacks on reveal.
-	if (!hidden && window->display->headless && !wl_list_empty(&window->display->callback_surfaces))
-		schedule_frame_callbacks(window->display);
+	if (!hidden && display->headless && !wl_list_empty(&display->callback_surfaces))
+		schedule_frame_callbacks(display);
 }
 static bool request_surface_frame(owl_surface *surface);
 static bool request_surface_frame_for_update(owl_surface *surface, bool visual_change);
@@ -1953,12 +1973,7 @@ void owl_window_focus(owl_window *window) {
 
 	owl_window *other;
 	wl_list_for_each(other, &window->display->windows, link) {
-		if (other->focused && other != window) {
-			other->focused = false;
-			owl_invoke_window_callback(window->display, OWL_WINDOW_EVENT_UNFOCUS, other);
-			owl_xdg_toplevel_send_configure(other, other->width, other->height);
-			owl_foreign_toplevel_update_state(window->display, other);
-		}
+		if (other != window) window_unfocus(other);
 	}
 
 	window->focused = true;
