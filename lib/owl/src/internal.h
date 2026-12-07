@@ -510,6 +510,8 @@ struct owl_display {
 
 	owl_render_callback render_callback;
 	void *render_callback_data;
+	owl_output_frame_callback output_frame_callback;
+	void *output_frame_data;
 	owl_lock_callback lock_callback;
 	void *lock_callback_data;
 

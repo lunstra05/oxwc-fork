@@ -1398,7 +1398,11 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
             continue;
         }
         if (!box_on_output(target, output) &&
-            !(window->animation.active && box_on_output(window->animation.from, output))) continue;
+            !(window->animation.active && box_on_output(window->animation.from, output))) {
+            if (window->output == output && window->animation.active && window->animation.workarea)
+                owl_window_stop_animation(window);
+            continue;
+        }
 
         float radius = window_corner_radius(window, target);
         float opacity = 1;
@@ -1416,8 +1420,9 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
             window->animation.started = false;
         }
         window->animation.opening = false;
+        bool geometry_on_output = window->animation.workarea && window->output == output;
         if (!output->current_bo || window->resizing ||
-            !box_on_output(window->animation.from, output) ||
+            (!geometry_on_output && !box_on_output(window->animation.from, output)) ||
             (!window->output && !box_inside_output(window->animation.from, output))) {
             window->animation.active = false;
         }
@@ -2039,7 +2044,9 @@ void owl_render_frame(owl_display *display, owl_output *output) {
     glUniform2f(uniform_screen_size, (float)output->width, (float)output->height);
 
     uint32_t now = get_time_ms();
-    bool animate = sample_window_animations(display, output, now);
+    bool animate = !display->locked && display->output_frame_callback &&
+        display->output_frame_callback(output, display->output_frame_data);
+    animate |= sample_window_animations(display, output, now);
     frame_presentation_output = output;
     if (display->locked) {
         render_close_animations(display, output, now);
@@ -2166,6 +2173,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
         }
         output->current_bo = bo;
         owl_presentation_modeset(output);
+        if (animate) owl_output_request_frame(output);
         if (display->render_stats_timer) display->render_stats.frames++;
 
         owl_surface_send_frame_done(display, get_time_ms());
@@ -2221,6 +2229,12 @@ void owl_set_inactive_dim(owl_display *display, float dim) {
     if (display->inactive_dim == dim) return;
     display->inactive_dim = dim;
     owl_display_request_frame(display);
+}
+
+void owl_set_output_frame_callback(owl_display *display, owl_output_frame_callback callback, void *data) {
+    if (!display) return;
+    display->output_frame_callback = callback;
+    display->output_frame_data = data;
 }
 
 void owl_set_render_callback(owl_display *display, owl_render_callback callback, void *data) {

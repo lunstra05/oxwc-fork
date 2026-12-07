@@ -134,78 +134,6 @@ static void gaps_for(
 	if (*outer < 0) *outer = 0;
 }
 
-#define SPRING_STIFFNESS 800.0
-#define SPRING_DAMPING_RATIO 1.0
-#define SPRING_EPSILON 0.5
-
-static double spring_calc(oxwc_scroll_anim *anim, double t) {
-	double stiffness = SPRING_STIFFNESS;
-	double beta = SPRING_DAMPING_RATIO * sqrt(stiffness);
-	double x0 = anim->from - anim->to;
-	double v0 = anim->velocity;
-	return anim->to + exp(-beta * t) * (x0 + (beta * x0 + v0) * t);
-}
-
-static int anim_tick(void *data);
-
-static void anim_start(
-        oxwc_output_state *state,
-        oxwc_server *server,
-        double from,
-        double to,
-        double velocity
-    ) {
-	state->scroll_anim = (oxwc_scroll_anim){
-		.active = true,
-		.from = from,
-		.to = to,
-		.velocity = velocity,
-		.start_time_ms = get_time_ms(),
-	};
-	if (!server->anim_timer) {
-		struct wl_event_loop *loop = owl_display_get_event_loop(server->display);
-		server->anim_timer = wl_event_loop_add_timer(loop, anim_tick, server);
-	}
-	wl_event_source_timer_update(server->anim_timer, 16);
-}
-
-static void anim_stop(oxwc_output_state *state) {
-	state->scroll_anim.active = false;
-}
-
-static int anim_tick(void *data) {
-	oxwc_server *server = data;
-	bool any_active = false;
-
-	for (int i = 0; i < server->output_count; i++) {
-		oxwc_output_state *state = &server->output_states[i];
-		if (!state->scroll_anim.active) continue;
-
-		int previous_offset = state->scroll_offset;
-		double t = (get_time_ms() - state->scroll_anim.start_time_ms) / 1000.0;
-		double pos = spring_calc(&state->scroll_anim, t);
-		double diff = fabs(pos - state->scroll_anim.to);
-
-		if (diff < SPRING_EPSILON) {
-			state->scroll_offset = (int)state->scroll_anim.to;
-			anim_stop(state);
-		} else {
-			state->scroll_offset = (int)pos;
-			any_active = true;
-		}
-
-		if (state->scroll_offset != previous_offset) arrange_output(server, state->output, false);
-	}
-
-	if (any_active) {
-		wl_event_source_timer_update(server->anim_timer, 16);
-	} else if (server->anim_timer) {
-		wl_event_source_timer_update(server->anim_timer, 0);
-	}
-
-	return 0;
-}
-
 oxwc_server *g_server = NULL;
 
 static bool is_visible(oxwc_toplevel *toplevel) {
@@ -236,17 +164,6 @@ static int exclusive_extent(int zone, int margin, int available) {
 	int64_t extent = (int64_t)zone + margin;
 	if (extent <= 0) return 0;
 	return extent > available ? available : (int)extent;
-}
-
-/**
- * pixel width of a window in the scrolling strip
- * proportion: (area_w - gap) * proportion - gap, fixed: just the fixed value
- */
-static int get_win_width(int area_w, int g, oxwc_width width) {
-	if (width.type == OXWC_WIDTH_FIXED) {
-		return (int) width.value;
-	}
-	return (int)((area_w - g) * width.value - g);
 }
 
 /**
@@ -307,7 +224,7 @@ static int count_tiled_on(oxwc_server *server, owl_output *output) {
 	return n;
 }
 
-typedef enum { LAYOUT_IMMEDIATE, LAYOUT_WAIT, LAYOUT_WORKAREA } layout_update;
+typedef enum { LAYOUT_IMMEDIATE, LAYOUT_WAIT, LAYOUT_ANIMATE_GEOMETRY } layout_update;
 
 static void place_for_layout(owl_window *window, int x, int y, int width, int height,
                              layout_update update) {
@@ -319,13 +236,162 @@ static void place_for_layout(owl_window *window, int x, int y, int width, int he
 	if (resized) owl_window_wait_for_resize(window);
 	// Sliding a resized buffer inside its new tile exposes a strip of wallpaper
 	// in every moving row. Present those rows together at their final positions.
-	if (window->tiled && update == LAYOUT_WORKAREA && (moved || resized)) {
+	if (update == LAYOUT_ANIMATE_GEOMETRY && (moved || resized)) {
 		owl_window_animate_workarea(window);
 	} else if (window->tiled && resized) {
 		if (window->animation.active) owl_window_stop_animation(window);
 	} else if (moved || resized) {
 		owl_window_animate_layout(window);
 	}
+}
+
+static void anim_stop(oxwc_output_state *state) {
+	state->scroll_anim.active = false;
+}
+
+static bool same_scroll_column(const oxwc_toplevel *a, const oxwc_toplevel *b) {
+	return a == b || (a->scroll_column_id && a->scroll_column_id == b->scroll_column_id &&
+	                  a->output == b->output && a->tags == b->tags);
+}
+
+static oxwc_toplevel *scroll_column_first(oxwc_toplevel *t) {
+	if (!t->scroll_column_id) return t;
+	oxwc_toplevel *first = t;
+	for (oxwc_toplevel *row = t->prev; row; row = row->prev) {
+		if (same_scroll_column(t, row) && is_tiled_on(row, t->output)) first = row;
+	}
+	return first;
+}
+
+static oxwc_toplevel *scroll_column_last(oxwc_toplevel *t) {
+	if (!t->scroll_column_id) return t;
+	oxwc_toplevel *last = t;
+	for (oxwc_toplevel *row = t->next; row; row = row->next) {
+		if (same_scroll_column(t, row) && is_tiled_on(row, t->output)) last = row;
+	}
+	return last;
+}
+
+static oxwc_toplevel *scroll_nearest_row(oxwc_toplevel *column, oxwc_toplevel *from) {
+	if (!column->scroll_column_id || same_scroll_column(column, from)) return column;
+	double center = from->window->y + from->window->height / 2.0;
+	double best_distance = INFINITY;
+	oxwc_toplevel *best = column;
+	for (oxwc_toplevel *row = scroll_column_first(column); row; row = row->next) {
+		if (!same_scroll_column(column, row) || !is_tiled_on(row, column->output)) continue;
+		double distance = fabs(row->window->y + row->window->height / 2.0 - center);
+		if (distance < best_distance) {
+			best_distance = distance;
+			best = row;
+		}
+	}
+	return best;
+}
+
+static double scroll_clamp(const oxwc_output_state *state, double offset) {
+	return fmin(state->scroll_max, fmax(state->scroll_min, offset));
+}
+
+static double scroll_center(const oxwc_output_state *state, const oxwc_toplevel *column) {
+	return column->scroll_x + (column->scroll_width - state->scroll_area.w) / 2.0;
+}
+
+static oxwc_toplevel *scroll_column_by_id(oxwc_server *server, owl_output *output, uint64_t id) {
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next)
+		if (t->ipc_id == id && is_tiled_on(t, output)) return t;
+	return NULL;
+}
+
+static double scroll_target(oxwc_server *server, oxwc_output_state *state,
+                            const oxwc_toplevel *column, const oxwc_toplevel *previous,
+                            double offset) {
+	int left = column->scroll_x, right = left + column->scroll_width;
+	int view_width = state->scroll_area.w;
+	bool center = server->config.scroll_center == OXWC_SCROLL_CENTER_ALWAYS;
+	if (server->config.scroll_center == OXWC_SCROLL_CENTER_ON_OVERFLOW && previous) {
+		int group_left = left < previous->scroll_x ? left : previous->scroll_x;
+		int previous_right = previous->scroll_x + previous->scroll_width;
+		int group_right = right > previous_right ? right : previous_right;
+		center = group_right - group_left > view_width;
+	}
+
+	if (center) offset = scroll_center(state, column);
+	else if (left < offset) offset = left;
+	else if (right > offset + view_width) offset = right - view_width;
+	return scroll_clamp(state, offset);
+}
+
+// Scrolling translates the strip without re-running layout or resizing clients.
+static bool scroll_place(oxwc_server *server, oxwc_output_state *state, double offset) {
+	offset = scroll_clamp(state, offset);
+	if (state->scroll_offset == offset) return false;
+	int previous = (int)lround(state->scroll_offset);
+	int next = (int)lround(offset);
+	state->scroll_offset = offset;
+	if (previous == next) return false;
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next)
+		if (is_tiled_on(t, state->output))
+			owl_window_scroll(t->window, state->scroll_area.x + t->scroll_x - next);
+	ipc_geometry_changed(server);
+	return true;
+}
+
+static void scroll_to(oxwc_server *server, oxwc_output_state *state, double target, double velocity) {
+	target = scroll_clamp(state, target);
+	int duration = server->config.animation_duration_ms;
+	if (state->scroll_anim.active && state->scroll_anim.to == target && duration > 0) return;
+	anim_stop(state);
+	if (lround(target) == lround(state->scroll_offset)) {
+		state->scroll_offset = target;
+		return;
+	}
+	if (duration <= 0 || owl_output_get_refresh_mhz(state->output) <= 0 ||
+	    owl_output_is_powered_off(state->output)) {
+		scroll_place(server, state, target);
+	} else {
+		// A cubic with zero final velocity is monotonic when its starting
+		// velocity points toward the target and is at most three times the mean.
+		double distance = target - state->scroll_offset;
+		double max_speed = 3 * fabs(distance) / duration;
+		double initial_velocity = velocity * distance > 0
+			? copysign(fmin(fabs(velocity), max_speed), distance) : 0;
+		state->scroll_anim = (oxwc_scroll_anim){
+			.active = true, .from = state->scroll_offset, .to = target,
+			.initial_velocity = initial_velocity, .velocity = initial_velocity,
+		};
+	}
+	owl_output_request_frame(state->output);
+}
+
+static bool on_output_frame(owl_output *output, void *data) {
+	oxwc_server *server = data;
+	oxwc_output_state *state = get_output_state(server, output);
+	if (!state) return false;
+	if (state->gesture_active && state->gesture_horizontal) {
+		scroll_place(server, state, state->gesture_offset);
+		return false;
+	}
+	oxwc_scroll_anim *anim = &state->scroll_anim;
+	if (anim->active) {
+		uint64_t now = get_time_ms();
+		if (!anim->start_time_ms) anim->start_time_ms = now;
+		int duration = server->config.animation_duration_ms;
+		double t = duration > 0 ? fmin(1, (now - anim->start_time_ms) / (double)duration) : 1;
+		double remaining = 1 - t;
+		double distance = anim->to - anim->from;
+		double offset = anim->from + distance * t * t * (3 - 2 * t) +
+		                anim->initial_velocity * duration * t * remaining * remaining;
+		anim->velocity = duration > 0 ? 6 * distance * t * remaining / duration +
+		                 anim->initial_velocity * remaining * (1 - 3 * t) : 0;
+		scroll_place(server, state, offset);
+		anim->active = lround(offset) != lround(anim->to);
+		if (!anim->active) state->scroll_offset = anim->to;
+	}
+	if (!anim->active && server->scroll_warp_output == output) {
+		server->scroll_warp_output = NULL;
+		if (server->config.warp_cursor && output == server->active_output) warp_to_focused(server);
+	}
+	return anim->active;
 }
 
 static void arrange_scroll(
@@ -339,66 +405,83 @@ static void arrange_scroll(
     ) {
 	int gap_inner, gap_outer;
 	gaps_for(server, n, &gap_inner, &gap_outer);
-	oxwc_toplevel *t;
+	gap_outer = fmin(gap_outer, (fmin(area.w, area.h) - 1) / 2);
+	rect view = {area.x + gap_outer, area.y + gap_outer, area.w - 2 * gap_outer, area.h - 2 * gap_outer};
+	int row_gap = gap_inner;
+	gap_inner = fmin(gap_inner, view.w - 1);
 
-	int win_height = area.h - 2 * gap_outer;
-
-	if (n == 1) {
-		state->scroll_offset = 0;
-	}
-
-	int focused_left = 0;
-	int focused_right = 0;
-	int pos = gap_outer;
-	bool found_focused = false;
-
-	for (t = server->toplevels; t; t = t->next) {
+	bool same_strip = state->scroll_tagset == state->tagset && state->scroll_width > 0;
+	oxwc_toplevel *previous = same_strip
+		? scroll_column_by_id(server, output, state->scroll_focus_id) : NULL;
+	oxwc_toplevel *focused = state->focused && is_tiled_on(state->focused, output) ? state->focused : previous;
+	oxwc_toplevel *anchor = previous ? previous : focused;
+	bool has_anchor = same_strip && anchor && anchor->scroll_output == output &&
+	                  anchor->scroll_width > 0 && anchor->window->tiled;
+	double offset = state->scroll_offset;
+	int pos = 0;
+	oxwc_toplevel *first = NULL, *last = NULL;
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
 		if (!is_tiled_on(t, output)) continue;
-
-		int win_width = get_win_width(area.w, gap_inner, t->width);
-		if (t == state->focused) {
-			focused_left = pos;
-			focused_right = pos + win_width;
-			found_focused = true;
+		oxwc_toplevel *column = scroll_column_first(t);
+		int old_x = t->scroll_x;
+		if (column == t) {
+			double width = t->width.type == OXWC_WIDTH_FIXED ? t->width.value
+				: (area.w - gap_inner) * t->width.value - gap_inner;
+			t->scroll_x = pos;
+			t->scroll_width = (int)fmax(1, fmin(view.w, width));
+			t->scroll_rows = 0;
+			pos += t->scroll_width + gap_inner;
+			if (!first) first = t;
+			last = t;
+		} else {
+			t->scroll_x = column->scroll_x;
+			t->scroll_width = column->scroll_width;
 		}
-		pos += win_width + gap_inner;
+		t->scroll_row = column->scroll_rows++;
+		t->scroll_output = output;
+		if (has_anchor && t == anchor)
+			offset += (double)view.x + t->scroll_x - state->scroll_area.x - old_x;
 	}
 
-	if (!found_focused) {
-		pos = gap_outer;
-		for (t = server->toplevels; t; t = t->next) {
-			if (!is_tiled_on(t, output)) continue;
-			int win_width = get_win_width(area.w, gap_inner, t->width);
-			focused_left = pos;
-			focused_right = pos + win_width;
-			break;
-		}
+	state->scroll_tagset = state->tagset;
+	state->scroll_area = view;
+	state->scroll_width = pos - gap_inner;
+	state->scroll_min = 0;
+	state->scroll_max = fmax(0, state->scroll_width - view.w);
+	// Only explicit always-centering allows blank space beyond the strip.
+	if (server->config.scroll_center == OXWC_SCROLL_CENTER_ALWAYS) {
+		state->scroll_min = fmin(0, scroll_center(state, first));
+		state->scroll_max = fmax(state->scroll_max, scroll_center(state, last));
 	}
+	if (!focused) focused = first;
+	state->scroll_focus_id = focused->ipc_id;
 
-	if (adjust_scroll && !state->gesture_active) {
-		int view_left = state->scroll_offset;
-		int view_right = state->scroll_offset + area.w;
-
-		if (focused_left < view_left + gap_outer) {
-			state->scroll_offset = focused_left - gap_outer;
-		} else if (focused_right > view_right - gap_outer) {
-			state->scroll_offset = focused_right - area.w + gap_outer;
-		}
-
-		if (state->scroll_offset < 0) {
-			state->scroll_offset = 0;
-		}
+	double target = scroll_clamp(state, offset);
+	if (adjust_scroll && !state->gesture_active)
+		target = scroll_target(server, state, focused, previous, target);
+	bool animate = same_strip && adjust_scroll && !state->gesture_active &&
+		(state->scroll_anim.active || (previous && !same_scroll_column(previous, focused)));
+	if (state->gesture_active && state->gesture_horizontal) {
+		double shift = offset - state->scroll_offset;
+		state->gesture_offset = scroll_clamp(state, state->gesture_offset + shift);
+		state->gesture_start_offset = scroll_clamp(state, state->gesture_start_offset + shift);
 	}
-
-	pos = area.x + gap_outer - state->scroll_offset;
-	for (t = server->toplevels; t; t = t->next) {
+	anim_stop(state);
+	state->scroll_offset = animate ? scroll_clamp(state, offset) : target;
+	int viewport = (int)lround(state->scroll_offset);
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
 		if (!is_tiled_on(t, output)) continue;
-
-		int win_width = get_win_width(area.w, gap_inner, t->width);
 		owl_window_set_tiled(t->window, true);
-		place_for_layout(t->window, pos, area.y + gap_outer, win_width, win_height, update);
-		pos += win_width + gap_inner;
+		int rows = scroll_column_first(t)->scroll_rows;
+		int gap = rows > 1 ? (int)fmin(row_gap, fmax(0, (view.h - rows) / (rows - 1))) : 0;
+		int available = view.h - (rows - 1) * gap;
+		if (available < rows) available = rows;
+		int top = t->scroll_row * available / rows;
+		int bottom = (t->scroll_row + 1) * available / rows;
+		place_for_layout(t->window, view.x + t->scroll_x - viewport,
+		                 view.y + top + t->scroll_row * gap, t->scroll_width, bottom - top, update);
 	}
+	if (animate) scroll_to(server, state, target, 0);
 }
 
 /**
@@ -474,7 +557,12 @@ static void arrange_output_layout(
 
 	rect area = server_get_usable_area(server, output);
 	output->tiled_area = (owl_box){area.x, area.y, area.w, area.h};
-	if (area.w <= 0 || area.h <= 0) return;
+	if (area.w <= 0 || area.h <= 0) {
+		anim_stop(state);
+		state->scroll_width = 0;
+		state->gesture_active = false;
+		return;
+	}
 	owl_output_request_frame(output);
 	ipc_geometry_changed(server);
 
@@ -492,6 +580,9 @@ static void arrange_output_layout(
 
 	oxwc_toplevel *fullscreen = visible_fullscreen_on(server, output);
 	if (fullscreen) {
+		anim_stop(state);
+		state->scroll_width = 0;
+		state->gesture_active = false;
 		owl_window_set_tiled(fullscreen->window, false);
 		place_for_layout(fullscreen->window, output->x, output->y,
 		                 output->width, output->height, update);
@@ -502,7 +593,9 @@ static void arrange_output_layout(
 	for (t = server->toplevels; t; t = t->next) {
 		if (t->output == output && is_visible(t) && t->is_floating) {
 			owl_window_set_tiled(t->window, false);
-			if (t->window->width != t->float_w || t->window->height != t->float_h) {
+			bool resized = t->window->width != t->float_w || t->window->height != t->float_h;
+			bool moved = t->window->x != t->float_x || t->window->y != t->float_y;
+			if (resized || (update == LAYOUT_ANIMATE_GEOMETRY && moved)) {
 				place_for_layout(t->window, t->float_x, t->float_y, t->float_w, t->float_h, update);
 			} else {
 				owl_window_move(t->window, t->float_x, t->float_y);
@@ -517,9 +610,11 @@ static void arrange_output_layout(
 	}
 
 	int n = count_tiled_on(server, output);
-	if (n == 0) return;
-
-	if (tag_state_on(server, state)->layout == OXWC_LAYOUT_TILING) {
+	if (n == 0 || tag_state_on(server, state)->layout == OXWC_LAYOUT_TILING) {
+		anim_stop(state);
+		state->scroll_width = 0;
+		state->gesture_active = false;
+		if (n == 0) return;
 		arrange_tile(server, output, state, area, n, update);
 	} else {
 		arrange_scroll(server, output, state, area, n, adjust_scroll, update);
@@ -571,6 +666,18 @@ static void arrange_layout(oxwc_server *server, bool wait_for_resize) {
 	for (int i = 0; i < server->output_count; i++) {
 		arrange_output_layout(server, server->output_states[i].output, true, wait_for_resize ? LAYOUT_WAIT : LAYOUT_IMMEDIATE);
 	}
+	server_broadcast_outputs(server);
+}
+
+static layout_update geometry_update_on(oxwc_server *server, owl_output *output) {
+	oxwc_output_state *state = get_output_state(server, output);
+	if (!state || tag_state_on(server, state)->layout != OXWC_LAYOUT_SCROLLING) return LAYOUT_WAIT;
+	state->gesture_active = false;
+	return LAYOUT_ANIMATE_GEOMETRY;
+}
+
+static void arrange_geometry_change(oxwc_server *server, owl_output *output) {
+	arrange_output_layout(server, output, true, geometry_update_on(server, output));
 	server_broadcast_outputs(server);
 }
 
@@ -685,13 +792,31 @@ static bool set_output_tagset(oxwc_server *server, oxwc_output_state *state, uns
 	if (!state) return false;
 	tagset &= all_tags_mask(server);
 	if (!tagset || tagset == state->tagset) return false;
+	oxwc_tag_state *old_tag = tag_state_on(server, state);
+	if (old_tag->layout == OXWC_LAYOUT_SCROLLING) {
+		old_tag->scroll_offset = state->scroll_offset;
+		old_tag->scroll_focus_id = state->focused ? state->focused->ipc_id : 0;
+	}
 	anim_stop(state);
+	state->gesture_active = false;
+	state->scroll_tagset = 0;  // Workspace switches apply their viewport immediately.
 	state->prev_tagset = state->tagset;
 	state->tagset = tagset;
+	const oxwc_tag_state *new_tag = tag_state_on(server, state);
+	if (new_tag->layout == OXWC_LAYOUT_SCROLLING) {
+		state->scroll_offset = new_tag->scroll_offset;
+		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+			if (t->ipc_id != new_tag->scroll_focus_id || !is_focusable_on(t, state->output)) continue;
+			state->focused = t;
+			break;
+		}
+	}
 	update_workspace_states(server);
-	oxwc_toplevel *fullscreen = visible_fullscreen_on(server, server->active_output);
-	if (fullscreen) toplevel_focus(fullscreen);
-	else focus_first_visible(server);
+	if (state->output == server->active_output) {
+		oxwc_toplevel *fullscreen = visible_fullscreen_on(server, state->output);
+		if (fullscreen) toplevel_focus(fullscreen);
+		else focus_first_visible(server);
+	}
 	arrange_layout(server, true);
 	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
 		if (t->output != state->output || !is_visible(t)) continue;
@@ -752,6 +877,7 @@ static void move_to_tag(oxwc_server *server, int tag_idx) {
 	if (tag_idx < 0 || tag_idx >= tag_count(server)) return;
 	oxwc_toplevel *focused = get_focused(server);
 	if (!focused) return;
+	if (focused->tags != (1u << tag_idx)) focused->scroll_column_id = 0;
 	focused->tags = 1u << tag_idx;
 	arrange_layout(server, true);
 	update_workspace_clients(server);
@@ -778,52 +904,84 @@ static void toggle_tag(oxwc_server *server, int tag_idx) {
 	if (!focused) return;
 	unsigned int newtags = focused->tags ^ (1u << tag_idx);
 	if (newtags) {
+		focused->scroll_column_id = 0;
 		focused->tags = newtags;
 		arrange_layout(server, true);
 		update_workspace_clients(server);
 	}
 }
 
-static void focus_next(oxwc_server *server) {
-	oxwc_toplevel *focused = get_focused(server);
-	if (!focused) {
-		focus_first_visible(server);
+static void focus_adjacent(oxwc_server *server, oxwc_toplevel *previous, oxwc_toplevel *target) {
+	toplevel_focus(target);
+	oxwc_output_state *state = get_output_state(server, target->output);
+	if (state) state->gesture_active = false;
+	if (!state || !state->scroll_width ||
+	    !is_tiled_on(previous, target->output) || !is_tiled_on(target, target->output)) {
+		arrange(server);
 		return;
 	}
-	oxwc_toplevel *target = NULL;
-	for (oxwc_toplevel *t = focused->next; t; t = t->next) {
-		if (is_focusable_on(t, focused->output)) { target = t; break; }
-	}
-	if (!target) {
-		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-			if (is_focusable_on(t, focused->output)) { target = t; break; }
-		}
-	}
-	if (target && target != focused) {
-		toplevel_focus(target);
-		arrange(server);
+	state->scroll_focus_id = target->ipc_id;
+	if (!same_scroll_column(previous, target) || !state->scroll_anim.active) {
+		double velocity = state->scroll_anim.active ? state->scroll_anim.velocity : 0;
+		scroll_to(server, state, scroll_target(server, state, target, previous, state->scroll_offset), velocity);
 	}
 }
 
-static void focus_prev(oxwc_server *server) {
+static void focus_horizontal(oxwc_server *server, int direction) {
 	oxwc_toplevel *focused = get_focused(server);
 	if (!focused) {
 		focus_first_visible(server);
 		return;
 	}
-	oxwc_toplevel *target = NULL;
-	for (oxwc_toplevel *t = focused->prev; t; t = t->prev) {
-		if (is_focusable_on(t, focused->output)) { target = t; break; }
-	}
-	if (!target) {
-		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-			if (is_focusable_on(t, focused->output)) target = t;
+	oxwc_output_state *state = get_output_state(server, focused->output);
+	bool scrolling = state && state->scroll_width > 0;
+	oxwc_toplevel *origin = scrolling && is_tiled(focused) ? scroll_column_first(focused) : focused;
+	oxwc_toplevel *first = NULL, *last = NULL, *target = NULL;
+	bool passed_origin = false;
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+		if (!is_focusable_on(t, focused->output)) {
+			if (t == origin) {
+				passed_origin = true;
+				if (direction < 0) target = last;
+			}
+			continue;
 		}
+		if (scrolling && is_tiled(t) && t->scroll_row > 0) continue;
+		if (!first) first = t;
+		if (t == origin) {
+			passed_origin = true;
+			if (direction < 0) target = last;
+		} else if (direction > 0 && passed_origin) {
+			target = t;
+			break;
+		}
+		last = t;
 	}
-	if (target && target != focused) {
-		toplevel_focus(target);
-		arrange(server);
+	if (!target) target = direction > 0 ? first : last;
+	if (!target || (scrolling ? same_scroll_column(focused, target) : focused == target)) return;
+	if (scrolling && is_tiled(target)) target = scroll_nearest_row(target, focused);
+	focus_adjacent(server, focused, target);
+}
+
+static oxwc_toplevel *scroll_row_neighbor(oxwc_toplevel *t, int direction) {
+	if (!t->scroll_column_id) return NULL;
+	for (oxwc_toplevel *row = direction < 0 ? t->prev : t->next; row;
+	     row = direction < 0 ? row->prev : row->next) {
+		if (same_scroll_column(t, row) && is_tiled_on(row, t->output)) return row;
 	}
+	return NULL;
+}
+
+static bool focus_scroll_row(oxwc_server *server, int direction) {
+	oxwc_toplevel *t = get_focused(server);
+	oxwc_output_state *state = get_active_state(server);
+	if (!t || !state || !state->scroll_width || !is_tiled_on(t, state->output) || !direction)
+		return false;
+
+	oxwc_toplevel *row = scroll_row_neighbor(t, direction);
+	if (!row) return false;
+	focus_adjacent(server, t, row);
+	return true;
 }
 
 static void list_unlink(oxwc_server *server, oxwc_toplevel *t) {
@@ -849,12 +1007,96 @@ static void list_insert_before(oxwc_server *server, oxwc_toplevel *t, oxwc_tople
 	target->prev = t;
 }
 
+static oxwc_toplevel *neighboring_column(oxwc_server *server, oxwc_toplevel *focused,
+                                        int direction, bool wrap) {
+	oxwc_toplevel *previous = NULL, *first = NULL;
+	for (oxwc_toplevel *column = server->toplevels; column; column = column->next) {
+		if (!is_tiled_on(column, focused->output) || column->scroll_row != 0) continue;
+		if (!first) first = column;
+		if (direction > 0 && column->scroll_x > focused->scroll_x) return column;
+		if (direction < 0 && column->scroll_x == focused->scroll_x && previous) return previous;
+		previous = column;
+	}
+	return wrap ? (direction > 0 ? first : previous) : NULL;
+}
+
+static bool scroll_join_or_split(oxwc_server *server, int direction) {
+	oxwc_toplevel *t = get_focused(server);
+	oxwc_output_state *state = get_active_state(server);
+	if (!t || !state || !state->scroll_width || !is_tiled_on(t, state->output) || !direction)
+		return false;
+	oxwc_toplevel *first = scroll_column_first(t);
+	oxwc_toplevel *last = scroll_column_last(t);
+	if (first != last) {
+		// Anchor the remaining stack while the focused row becomes its own column.
+		state->scroll_focus_id = (first == t ? last : first)->ipc_id;
+		t->scroll_column_id = 0;
+		if (direction < 0 && first != t) {
+			list_unlink(server, t);
+			list_insert_before(server, t, first);
+		} else if (direction > 0 && last != t) {
+			list_unlink(server, t);
+			list_insert_after(t, last);
+		}
+	} else {
+		oxwc_toplevel *neighbor = neighboring_column(server, t, direction, false);
+		if (!neighbor || neighbor->tags != t->tags || neighbor->scroll_rows >= state->scroll_area.h)
+			return false;
+		last = scroll_column_last(neighbor);
+		if (!neighbor->scroll_column_id) neighbor->scroll_column_id = ++server->scroll_next_column_id;
+		t->scroll_column_id = neighbor->scroll_column_id;
+		t->width = neighbor->width;
+		t->preset_index = neighbor->preset_index;
+		state->scroll_focus_id = neighbor->ipc_id;
+		list_unlink(server, t);
+		list_insert_after(t, last);
+	}
+	arrange_geometry_change(server, state->output);
+	return true;
+}
+
+static void move_scroll_column(oxwc_server *server, oxwc_toplevel *focused, int direction) {
+	oxwc_toplevel *target = neighboring_column(server, focused, direction, true);
+	if (!target || same_scroll_column(focused, target)) return;
+	bool before = target->scroll_x < focused->scroll_x;
+	oxwc_toplevel *first = scroll_column_first(focused);
+	oxwc_toplevel *last = scroll_column_last(focused);
+	oxwc_toplevel *insert = before ? target : scroll_column_last(target);
+	oxwc_toplevel *detached = NULL;
+	oxwc_toplevel **tail = &detached;
+	for (oxwc_toplevel *row = first; row;) {
+		oxwc_toplevel *next = row == last ? NULL : row->next;
+		if (same_scroll_column(focused, row) && is_tiled_on(row, focused->output)) {
+			list_unlink(server, row);
+			*tail = row;
+			tail = &row->next;
+		}
+		row = next;
+	}
+	while (detached) {
+		oxwc_toplevel *row = detached;
+		detached = row->next;
+		if (before) list_insert_before(server, row, insert);
+		else {
+			list_insert_after(row, insert);
+			insert = row;
+		}
+	}
+	arrange_geometry_change(server, focused->output);
+}
+
 /**
  * moves the focused tiled window one slot along the stack, wraps at both ends
  */
 static void move_in_stack(oxwc_server *server, int dir) {
 	oxwc_toplevel *t = get_focused(server);
 	if (!t || !is_tiled(t)) return;
+
+	oxwc_output_state *state = get_active_state(server);
+	if (state && state->scroll_width) {
+		move_scroll_column(server, t, dir);
+		return;
+	}
 
 	oxwc_toplevel *target = NULL;
 	if (dir > 0) {
@@ -924,6 +1166,7 @@ static void move_toplevel_to_output(oxwc_server *server, oxwc_toplevel *t, owl_o
 		if (t->float_y < out->y) t->float_y = out->y;
 	}
 
+	t->scroll_column_id = 0;
 	t->output = out;
 	if (!follow) return;
 	if (new_state) {
@@ -959,6 +1202,15 @@ static void toggle_fullscreen(oxwc_server *server) {
 	owl_window_set_fullscreen(t->window, !t->window->fullscreen);
 }
 
+static void sync_scroll_column_width(oxwc_server *server, const oxwc_toplevel *t) {
+	if (!t->scroll_column_id) return;
+	for (oxwc_toplevel *row = server->toplevels; row; row = row->next) {
+		if (row == t || !same_scroll_column(t, row)) continue;
+		row->width = t->width;
+		row->preset_index = t->preset_index;
+	}
+}
+
 static void toggle_width(oxwc_server *server, int dir) {
 	oxwc_toplevel *t = get_focused(server);
 	if (!t || t->is_floating) return;
@@ -969,7 +1221,8 @@ static void toggle_width(oxwc_server *server, int dir) {
 
 	t->width.type = OXWC_WIDTH_PROPORTION;
 	t->width.value = oxwc_width_presets[t->preset_index];
-	arrange_layout(server, true);
+	sync_scroll_column_width(server, t);
+	arrange_geometry_change(server, t->output);
 }
 
 static void maximize(oxwc_server *server) {
@@ -984,7 +1237,8 @@ static void maximize(oxwc_server *server) {
 		t->width.type = OXWC_WIDTH_PROPORTION;
 		t->width.value = 1.0f;
 	}
-	arrange_layout(server, true);
+	sync_scroll_column_width(server, t);
+	arrange_geometry_change(server, t->output);
 }
 
 static void broadcast_layout(oxwc_server *server) {
@@ -1000,10 +1254,9 @@ static void set_layout(oxwc_server *server, oxwc_layout layout) {
 	for (int i = 0; i < tag_count(server); i++) {
 		if (active->tagset & (1u << i)) active->tag_states[i].layout = layout;
 	}
-	for (int i = 0; i < server->output_count; i++) {
-		server->output_states[i].scroll_offset = 0;
-		anim_stop(&server->output_states[i]);
-	}
+	active->scroll_tagset = 0;
+	active->gesture_active = false;
+	anim_stop(active);
 	arrange_layout(server, true);
 	broadcast_layout(server);
 }
@@ -1028,7 +1281,8 @@ static void adjust_master_factor(oxwc_server *server, int percent) {
 		t->width.type = OXWC_WIDTH_PROPORTION;
 		t->width.value = v;
 		t->preset_index = -1;
-		arrange_layout(server, true);
+		sync_scroll_column_width(server, t);
+		arrange_geometry_change(server, t->output);
 		return;
 	}
 	ts->mfact += percent / 100.0f;
@@ -1047,7 +1301,11 @@ static void inc_num_master(oxwc_server *server, int delta) {
 
 static void toggle_gaps(oxwc_server *server) {
 	server->gaps_enabled = !server->gaps_enabled;
-	arrange_layout(server, true);
+	for (int i = 0; i < server->output_count; i++) {
+		owl_output *output = server->output_states[i].output;
+		arrange_output_layout(server, output, true, geometry_update_on(server, output));
+	}
+	server_broadcast_outputs(server);
 }
 
 static void place_floating(oxwc_server *server, oxwc_toplevel *t, rect area) {
@@ -1076,6 +1334,7 @@ static void place_floating(oxwc_server *server, oxwc_toplevel *t, rect area) {
  */
 static void set_floating(oxwc_server *server, oxwc_toplevel *t, bool floating) {
 	if (!t || t->is_floating == floating) return;
+	t->scroll_column_id = 0;
 	t->is_floating = floating;
 	if (!floating) return;
 
@@ -1103,7 +1362,7 @@ static void togglefloating(oxwc_server *server) {
 	oxwc_toplevel *t = get_focused(server);
 	if (!t || t->is_fullscreen) return;
 	set_floating(server, t, !t->is_floating);
-	arrange_layout(server, true);
+	arrange_geometry_change(server, t->output);
 }
 
 static oxwc_window_rule *find_window_rule(oxwc_server *server, owl_window *window) {
@@ -1184,9 +1443,16 @@ static void on_window_fullscreen(owl_display *display, owl_window *window, void 
 	if (toplevel->is_fullscreen && is_visible(toplevel)) {
 		toplevel_focus(toplevel);
 	}
-	arrange_layout(server, true);
-	// A fullscreen change can affect rounding even when the geometry stays put.
-	owl_window_animate_layout(window);
+	layout_update update = geometry_update_on(server, toplevel->output);
+	arrange_output_layout(server, toplevel->output, true, update);
+	if (update == LAYOUT_ANIMATE_GEOMETRY) {
+		owl_window_wait_for_configure(window);
+		// A fullscreen transition can change rounding without changing size.
+		owl_window_animate_workarea(window);
+	} else {
+		owl_window_animate_layout(window);
+	}
+	server_broadcast_outputs(server);
 }
 
 static void on_window_destroy(owl_display *display, owl_window *window, void *data) {
@@ -1199,8 +1465,12 @@ static void on_window_destroy(owl_display *display, owl_window *window, void *da
 		oxwc_output_state *state = get_output_state(server, output);
 		if (state && affects_layout) anim_stop(state);
 
+		bool stack_reflows = affects_layout && toplevel->scroll_column_id &&
+			(scroll_row_neighbor(toplevel, 1) || scroll_row_neighbor(toplevel, -1));
+		layout_update update = !affects_layout ? LAYOUT_IMMEDIATE :
+			stack_reflows ? geometry_update_on(server, output) : LAYOUT_WAIT;
 		toplevel_destroy(toplevel);
-		arrange_output_layout(server, output, true, affects_layout ? LAYOUT_WAIT : LAYOUT_IMMEDIATE);
+		arrange_output_layout(server, output, true, update);
 		server_broadcast_outputs(server);
 		update_workspace_clients(server);
 	}
@@ -1255,6 +1525,7 @@ static bool on_key_press(owl_display *display, owl_input *input, void *data) {
  */
 static bool on_pointer_motion(owl_display *display, owl_input *input, void *data) {
 	oxwc_server *server = data;
+	if (!server->warping) server->scroll_warp_output = NULL;
 	int x = input->pointer_x;
 	int y = input->pointer_y;
 
@@ -1269,7 +1540,7 @@ static bool on_pointer_motion(owl_display *display, owl_input *input, void *data
 	oxwc_toplevel *toplevel = toplevel_at(server, x, y);
 	if (toplevel) {
 		oxwc_output_state *state = get_output_state(server, toplevel->output);
-		if (state && state->scroll_anim.active) return false;
+		if (state && (state->scroll_anim.active || state->gesture_active)) return false;
 	}
 	owl_output *out = owl_output_at(display, x, y);
 	bool entered_empty_output = !toplevel && out && out != server->active_output;
@@ -1294,6 +1565,7 @@ static bool on_pointer_motion(owl_display *display, owl_input *input, void *data
 
 static bool on_button_press(owl_display *display, owl_input *input, void *data) {
 	oxwc_server *server = data;
+	server->scroll_warp_output = NULL;
 	int x = input->pointer_x;
 	int y = input->pointer_y;
 
@@ -1375,7 +1647,7 @@ static void apply_layer_rule(owl_display *display, owl_layer_surface *surface, v
 
 static void on_layer_surface_layout_change(owl_display *display, owl_layer_surface *surface, void *data) {
 	oxwc_server *server = data;
-	arrange_output_layout(server, surface->output, true, LAYOUT_WORKAREA);
+	arrange_output_layout(server, surface->output, true, LAYOUT_ANIMATE_GEOMETRY);
 	server_broadcast_outputs(server);
 }
 
@@ -1402,154 +1674,120 @@ static void on_render_window(owl_display *display, owl_window *window, void *dat
 	owl_render_window_border(window, server->config.border_width, color);
 }
 
-static bool gestures_active(oxwc_server *server) {
-	return server_current_layout(server) == OXWC_LAYOUT_SCROLLING;
-}
-
 static void on_gesture_begin(owl_display *display, owl_gesture *gesture, void *data) {
 	oxwc_server *server = data;
+	oxwc_output_state *state = get_active_state(server);
+	if (gesture->fingers != 3 || !state || state->scroll_min == state->scroll_max ||
+	    state->scroll_width <= state->scroll_area.w || owl_display_is_locked(display)) return;
 
-	if (gesture->fingers == 3 && gestures_active(server)) {
-		oxwc_output_state *state = get_active_state(server);
-		if (!state) return;
-		state->gesture_active = true;
-		state->gesture_start_offset = state->scroll_offset;
-		state->gesture_start_focused = state->focused;
-		state->gesture_cumulative_dx = 0;
-		state->gesture_history_len = 0;
-	}
+	if (server->gesture_output) return;
+	server->gesture_output = state->output;
+	state->gesture_active = true;
+	state->gesture_horizontal = false;
+	state->gesture_dx = state->gesture_dy = 0;
 }
 
 static void on_gesture_update(owl_display *display, owl_gesture *gesture, void *data) {
 	oxwc_server *server = data;
+	oxwc_output_state *state = get_output_state(server, server->gesture_output);
+	if (!state || !state->gesture_active || owl_display_is_locked(display)) return;
 
-	if (gesture->fingers == 3) {
-		oxwc_output_state *state = get_active_state(server);
-		if (!state || !state->output || !state->gesture_active) return;
-
-		rect area = server_get_usable_area(server, state->output);
-		int n = count_tiled_on(server, state->output);
-		int gap_inner, gap_outer;
-		gaps_for(server, n, &gap_inner, &gap_outer);
-
-		int total_width = gap_outer;
-		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-			if (is_tiled_on(t, state->output)) {
-				total_width += get_win_width(area.w, gap_inner, t->width) + gap_inner;
-			}
+	double delta = gesture->dx * 2.0;
+	if (!state->gesture_horizontal) {
+		state->gesture_dx += gesture->dx;
+		state->gesture_dy += gesture->dy;
+		if (fmax(fabs(state->gesture_dx), fabs(state->gesture_dy)) < 3) return;
+		if (fabs(state->gesture_dx) < fabs(state->gesture_dy)) {
+			state->gesture_active = false;
+			return;
 		}
-
-		state->scroll_offset += (int)(gesture->dx * 2.0);
-		state->gesture_cumulative_dx += gesture->dx * 2.0;
-
-		uint64_t now = get_time_ms();
-
-		if (state->gesture_history_len < OXWC_GESTURE_HISTORY_SIZE) {
-			state->gesture_history[state->gesture_history_len++] = (oxwc_gesture_event){
-				.dx = gesture->dx * 2.0,
-				.timestamp_ms = now,
-			};
-		} else {
-			memmove(&state->gesture_history[0], &state->gesture_history[1],
-			        (OXWC_GESTURE_HISTORY_SIZE - 1) * sizeof(oxwc_gesture_event));
-			state->gesture_history[OXWC_GESTURE_HISTORY_SIZE - 1] = (oxwc_gesture_event){
-				.dx = gesture->dx * 2.0,
-				.timestamp_ms = now,
-			};
-		}
-
-		int min_scroll = -area.w;
-		int max_scroll = total_width;
-		if (state->scroll_offset < min_scroll) state->scroll_offset = min_scroll;
-		if (state->scroll_offset > max_scroll) state->scroll_offset = max_scroll;
-
-		arrange_output(server, state->output, false);
+		anim_stop(state);
+		server->scroll_warp_output = NULL;
+		state->gesture_horizontal = true;
+		state->gesture_start_offset = state->gesture_offset = state->scroll_offset;
+		state->gesture_start_focused = scroll_column_by_id(server, state->output, state->scroll_focus_id);
+		state->gesture_history_len = 0;
+		delta = state->gesture_dx * 2.0;
 	}
+	double previous = state->gesture_offset;
+	state->gesture_offset = scroll_clamp(state, previous + delta);
+	if (state->gesture_history_len == OXWC_GESTURE_HISTORY_SIZE) {
+		memmove(state->gesture_history, state->gesture_history + 1,
+		        (OXWC_GESTURE_HISTORY_SIZE - 1) * sizeof(*state->gesture_history));
+		state->gesture_history_len--;
+	}
+	state->gesture_history[state->gesture_history_len++] = (oxwc_gesture_event){
+		.dx = state->gesture_offset - previous, .timestamp_ms = gesture->time_ms,
+	};
+	if (owl_output_get_refresh_mhz(state->output) <= 0)
+		scroll_place(server, state, state->gesture_offset);
+	else if (lround(state->gesture_offset) != lround(state->scroll_offset))
+		owl_output_request_frame(state->output);
 }
 
-static double calculate_gesture_velocity(oxwc_output_state *state) {
-	if (state->gesture_history_len < 2) return 0.0;
-
-	uint64_t now = get_time_ms();
-	uint64_t cutoff = now - OXWC_GESTURE_HISTORY_MS;
-
-	double total_delta = 0.0;
-	uint64_t first_time = 0;
-	uint64_t last_time = 0;
-	bool found_first = false;
-
+static double calculate_gesture_velocity(const oxwc_output_state *state, uint64_t now) {
+	uint64_t first = 0, last = 0;
+	double distance = 0;
 	for (int i = 0; i < state->gesture_history_len; i++) {
-		oxwc_gesture_event *ev = &state->gesture_history[i];
-		if (ev->timestamp_ms >= cutoff) {
-			total_delta += ev->dx;
-			if (!found_first) {
-				first_time = ev->timestamp_ms;
-				found_first = true;
-			}
-			last_time = ev->timestamp_ms;
-		}
+		const oxwc_gesture_event *event = &state->gesture_history[i];
+		if (now - event->timestamp_ms > OXWC_GESTURE_HISTORY_MS) continue;
+		if (first) distance += event->dx;
+		else first = event->timestamp_ms;
+		last = event->timestamp_ms;
 	}
-
-	uint64_t time_diff = last_time - first_time;
-	if (time_diff == 0) return 0.0;
-
-	return (total_delta / (double)time_diff) * 1000.0;
+	return last > first && now >= last ? distance / (double)(now - first) : 0;
 }
-
-#define DECELERATION_TOUCHPAD 0.997
 
 static void on_gesture_end(owl_display *display, owl_gesture *gesture, void *data) {
 	oxwc_server *server = data;
+	oxwc_output_state *state = get_output_state(server, server->gesture_output);
+	server->gesture_output = NULL;
+	if (!state || !state->gesture_active) return;
+	state->gesture_active = false;
+	if (!state->gesture_horizontal || owl_display_is_locked(display)) return;
 
-	if (gesture->fingers == 3) {
-		oxwc_output_state *state = get_active_state(server);
-		if (!state || !state->output || !state->gesture_active) return;
-
-		state->gesture_active = false;
-
-		rect area = server_get_usable_area(server, state->output);
-		int n = count_tiled_on(server, state->output);
-		int gap_inner, gap_outer;
-		gaps_for(server, n, &gap_inner, &gap_outer);
-		double velocity = calculate_gesture_velocity(state);
-
-		double decel = 1000.0 * log(DECELERATION_TOUCHPAD);
-		double projected_offset = state->scroll_offset - (velocity / decel);
-
-		oxwc_toplevel *best = NULL;
-		double best_snap = 0;
-		double best_dist = 1e9;
-		int pos = gap_outer;
-
-		for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-			if (!is_tiled_on(t, state->output)) continue;
-
-			int w = get_win_width(area.w, gap_inner, t->width);
-			double snap = pos - gap_outer;
-
-			double dist = fabs(snap - projected_offset);
-			if (dist < best_dist) {
-				best_dist = dist;
-				best_snap = snap;
-				best = t;
-			}
-
-			pos += w + gap_inner;
-		}
-
-		if (!best) {
-			arrange_output(server, state->output, true);
-			return;
-		}
-
-		if (best_snap < 0) best_snap = 0;
-
-		state->focused = best;
-		owl_window_focus(best->window);
-		server_broadcast_outputs(server);
-
-		anim_start(state, server, state->scroll_offset, best_snap, velocity);
+	double start = state->gesture_start_offset;
+	oxwc_toplevel *previous = state->gesture_start_focused;
+	state->gesture_start_focused = NULL;
+	if (previous && !is_tiled_on(previous, state->output)) previous = NULL;
+	if (gesture->cancelled) {
+		scroll_to(server, state, start, 0);
+		return;
 	}
+
+	// Project at most one viewport beyond the point where the fingers lifted.
+	double viewport = state->scroll_area.w;
+	double velocity = calculate_gesture_velocity(state, gesture->time_ms);
+	double momentum = velocity * 120;
+	double projected = scroll_clamp(state, state->gesture_offset + fmin(viewport, fmax(-viewport, momentum)));
+	double reference = previous ? scroll_center(state, previous) : start;
+	double desired_center = reference + projected - start;
+	double best_distance = INFINITY, best_focus_distance = INFINITY, best_target = start;
+	oxwc_toplevel *best = NULL;
+	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+		if (!is_tiled_on(t, state->output) || t->scroll_row != 0) continue;
+		double target = scroll_target(server, state, t, previous, start);
+		double distance = fabs(target - projected);
+		double focus_distance = fabs(scroll_center(state, t) - desired_center);
+		if (distance < best_distance || (distance == best_distance && focus_distance < best_focus_distance)) {
+			best_distance = distance;
+			best_focus_distance = focus_distance;
+			best_target = target;
+			best = t;
+		}
+	}
+	if (!best) return;
+	if (previous)
+		best = same_scroll_column(best, previous) ? previous : scroll_nearest_row(best, previous);
+
+	if (state->output == server->active_output) {
+		toplevel_focus(best);
+	} else if (state->focused != best) {
+		state->focused = best;
+		owl_output_request_frame(state->output);
+	}
+	state->scroll_focus_id = best->ipc_id;
+	scroll_to(server, state, best_target, velocity);
 }
 
 static oxwc_output_config *find_output_config(oxwc_server *server, const char *name) {
@@ -1613,6 +1851,8 @@ static void on_output_connect(owl_display *display, owl_output *output, void *da
 static void on_output_disconnect(owl_display *display, owl_output *output, void *data) {
 	oxwc_server *server = data;
 	if (server->shutting_down) return;
+	if (server->gesture_output == output) server->gesture_output = NULL;
+	if (server->scroll_warp_output == output) server->scroll_warp_output = NULL;
 
 	for (int i = 0; i < server->output_count; i++) {
 		if (server->output_states[i].output == output) {
@@ -1630,6 +1870,7 @@ static void on_output_disconnect(owl_display *display, owl_output *output, void 
 
 	oxwc_output_state *fallback = get_active_state(server);
 	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+		if (t->scroll_output == output) t->scroll_output = NULL;
 		if (t->output == output) {
 			t->output = server->active_output;
 			if (fallback) t->tags = fallback->tagset;
@@ -1646,7 +1887,19 @@ static void on_output_change(owl_display *display, owl_output *output, void *dat
 }
 
 static void on_lock_change(owl_display *display, void *data) {
-	ipc_state_changed(data);
+	oxwc_server *server = data;
+	if (owl_display_is_locked(display)) {
+		oxwc_output_state *state = get_output_state(server, server->gesture_output);
+		server->scroll_warp_output = NULL;
+		server->gesture_output = NULL;
+		if (state && state->gesture_active) {
+			state->gesture_active = false;
+			if (state->gesture_horizontal)
+				scroll_place(server, state, state->gesture_start_offset);
+			state->gesture_start_focused = NULL;
+		}
+	}
+	ipc_state_changed(server);
 }
 
 static void init_tag_states(oxwc_server *server) {
@@ -1683,7 +1936,10 @@ static void sync_workspaces(oxwc_server *server) {
 
 	unsigned int mask = all_tags_mask(server);
 	for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
-		if (!(t->tags & mask)) t->tags = 1;
+		if (!(t->tags & mask)) {
+			t->scroll_column_id = 0;
+			t->tags = 1;
+		}
 	}
 	for (int i = 0; i < server->output_count; i++) {
 		oxwc_output_state *state = &server->output_states[i];
@@ -1786,6 +2042,7 @@ bool server_init(oxwc_server *server, const char *config_path) {
 	owl_set_gesture_callback(server->display, OWL_GESTURE_SWIPE_UPDATE, on_gesture_update, server);
 	owl_set_gesture_callback(server->display, OWL_GESTURE_SWIPE_END, on_gesture_end, server);
 
+	owl_set_output_frame_callback(server->display, on_output_frame, server);
 	owl_set_render_callback(server->display, on_render_window, server);
 	owl_set_lock_callback(server->display, on_lock_change, server);
 
@@ -1852,18 +2109,15 @@ void server_cleanup(oxwc_server *server) {
 	owl_display_destroy(server->display);
 }
 
-static int focus_stack_remove(oxwc_server *server, oxwc_toplevel *toplevel) {
+static void focus_stack_remove(oxwc_server *server, oxwc_toplevel *toplevel) {
 	for (int i = 0; i < server->focus_stack_len; i++) {
 		if (server->focus_stack[i].toplevel == toplevel) {
-			int saved_scroll = server->focus_stack[i].scroll_offset;
 			memmove(&server->focus_stack[i], &server->focus_stack[i + 1],
 			        (server->focus_stack_len - i - 1) * sizeof(oxwc_focus_entry));
 			server->focus_stack_len--;
-			return saved_scroll;
+			return;
 		}
 	}
-	oxwc_output_state *state = toplevel ? get_output_state(server, toplevel->output) : NULL;
-	return state ? state->scroll_offset : 0;
 }
 
 static void focus_stack_push(oxwc_server *server, oxwc_toplevel *toplevel) {
@@ -1875,17 +2129,15 @@ static void focus_stack_push(oxwc_server *server, oxwc_toplevel *toplevel) {
 		server->focus_stack_len = OXWC_FOCUS_STACK_SIZE - 1;
 	}
 
-	oxwc_output_state *state = get_output_state(server, toplevel->output);
 	server->focus_stack[server->focus_stack_len++] = (oxwc_focus_entry){
 		.toplevel = toplevel,
-		.scroll_offset = state ? state->scroll_offset : 0,
 	};
 }
 
-static oxwc_focus_entry *focus_stack_get_previous(oxwc_server *server) {
+static oxwc_focus_entry *focus_stack_get_previous(oxwc_server *server, owl_output *output) {
 	for (int i = server->focus_stack_len - 1; i >= 0; i--) {
 		oxwc_focus_entry *entry = &server->focus_stack[i];
-		if (entry->toplevel && is_visible(entry->toplevel)) {
+		if (entry->toplevel && is_focusable_on(entry->toplevel, output)) {
 			return entry;
 		}
 	}
@@ -1912,6 +2164,8 @@ oxwc_toplevel *toplevel_create(oxwc_server *server, owl_window *window) {
 	oxwc_output_state *state = get_output_state(server, toplevel->output);
 	oxwc_toplevel *focused = state ? state->focused : NULL;
 
+	if (focused && state->scroll_width && is_tiled_on(focused, toplevel->output))
+		focused = scroll_column_last(focused);
 	if (focused) {
 		toplevel->prev = focused;
 		toplevel->next = focused->next;
@@ -1939,16 +2193,24 @@ void toplevel_destroy(oxwc_toplevel *toplevel) {
 	oxwc_server *server = toplevel->server;
 	oxwc_output_state *state = get_output_state(server, toplevel->output);
 
-	int saved_scroll = focus_stack_remove(server, toplevel);
+	focus_stack_remove(server, toplevel);
 
 	if (state && state->focused == toplevel) {
-		state->focused = NULL;
-		oxwc_focus_entry *entry = focus_stack_get_previous(server);
-		if (entry && entry->toplevel->output == toplevel->output) {
-			state->focused = entry->toplevel;
-			state->scroll_offset = saved_scroll;
-			owl_window_focus(entry->toplevel->window);
+		state->focused = state->scroll_width ? scroll_row_neighbor(toplevel, 1) : NULL;
+		if (!state->focused && state->scroll_width) state->focused = scroll_row_neighbor(toplevel, -1);
+		if (!state->focused) {
+			oxwc_focus_entry *entry = focus_stack_get_previous(server, toplevel->output);
+			if (entry) state->focused = entry->toplevel;
 		}
+		if (!state->focused) {
+			for (oxwc_toplevel *t = server->toplevels; t; t = t->next) {
+				if (t == toplevel || !is_focusable_on(t, state->output)) continue;
+				state->focused = t;
+				break;
+			}
+		}
+		if (state->focused && server->active_output == state->output)
+			owl_window_focus(state->focused->window);
 	}
 	for (int i = 0; i < server->output_count; i++) {
 		if (server->output_states[i].gesture_start_focused == toplevel) {
@@ -1988,6 +2250,7 @@ void toplevel_focus(oxwc_toplevel *toplevel) {
 	}
 	focus_stack_push(server, toplevel);
 	owl_window_focus(toplevel->window);
+	owl_output_request_frame(toplevel->output);
 	server_broadcast_outputs(server);
 }
 
@@ -2018,24 +2281,23 @@ oxwc_toplevel *toplevel_at(oxwc_server *server, int x, int y) {
 	return NULL;
 }
 
-/**
- * warps to where the scroll animation is heading, not where the window is right now
- */
+// Wait until the destination is visible before moving the pointer into it.
 static void warp_to_focused(oxwc_server *server) {
 	oxwc_toplevel *t = get_focused(server);
 	owl_output *output = t ? t->output : server->active_output;
 	if (!output) return;
+	oxwc_output_state *state = get_output_state(server, output);
+	if (state && state->scroll_anim.active) {
+		server->scroll_warp_output = output;
+		return;
+	}
+	server->scroll_warp_output = NULL;
 
 	int cx = output->x + output->width / 2;
 	int cy = output->y + output->height / 2;
 	if (t && t->window) {
 		owl_window *w = t->window;
-		int x = w->x;
-		oxwc_output_state *state = get_output_state(server, t->output);
-		if (state && state->scroll_anim.active) {
-			x += state->scroll_offset - (int)state->scroll_anim.to;
-		}
-		cx = x + w->width / 2;
+		cx = w->x + w->width / 2;
 		cy = w->y + w->height / 2;
 		if (cx < output->x) cx = output->x;
 		if (cx >= output->x + output->width) cx = output->x + output->width - 1;
@@ -2051,6 +2313,7 @@ static bool action_moves_focus(oxwc_action action) {
 	switch (action) {
 	case ACTION_FOCUS_NEXT:
 	case ACTION_FOCUS_PREV:
+	case ACTION_SCROLL_FOCUS_ROW:
 	case ACTION_FOCUS_MONITOR:
 	case ACTION_MOVE_NEXT:
 	case ACTION_MOVE_PREV:
@@ -2179,7 +2442,7 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 	case SET_FLOATING:
 		if (window->is_fullscreen) return "window is fullscreen";
 		set_floating(server, window, enabled);
-		arrange_layout(server, true);
+		arrange_geometry_change(server, window->output);
 		break;
 	case FOCUS_OUTPUT:
 		set_active_output(server, state->output);
@@ -2206,7 +2469,8 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 		for (int i = 0; i < tag_count(server); i++) {
 			if (state->tagset & (1u << i)) state->tag_states[i].layout = layout;
 		}
-		state->scroll_offset = 0;
+		state->scroll_tagset = 0;
+		state->gesture_active = false;
 		anim_stop(state);
 		arrange_output_layout(server, state->output, true, LAYOUT_WAIT);
 		server_broadcast_outputs(server);
@@ -2260,11 +2524,18 @@ bool server_dispatch(
 		if (config_reload(server)) server_apply_config(server);
 		break;
 	case ACTION_FOCUS_NEXT:
-		focus_next(server);
+		focus_horizontal(server, 1);
 		break;
 	case ACTION_FOCUS_PREV:
-		focus_prev(server);
+		focus_horizontal(server, -1);
 		break;
+	case ACTION_SCROLL_FOCUS_ROW:
+		if (owl_display_is_locked(server->display)) return false;
+		if (!focus_scroll_row(server, int_arg)) return false;
+		break;
+	case ACTION_SCROLL_JOIN_OR_SPLIT:
+		if (owl_display_is_locked(server->display)) return false;
+		return scroll_join_or_split(server, int_arg);
 	case ACTION_TOGGLE_WIDTH:
 		toggle_width(server, int_arg);
 		break;

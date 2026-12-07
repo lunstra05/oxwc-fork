@@ -506,6 +506,8 @@ static void handle_gesture_swipe(
     ) {
     owl_gesture gesture = {
         .fingers = libinput_event_gesture_get_finger_count(event),
+        .time_ms = libinput_event_gesture_get_time_usec(event) / 1000,
+        .cancelled = type == OWL_GESTURE_SWIPE_END && libinput_event_gesture_get_cancelled(event),
         .dx = (type == OWL_GESTURE_SWIPE_UPDATE) ? libinput_event_gesture_get_dx(event) : 0.0,
         .dy = (type == OWL_GESTURE_SWIPE_UPDATE) ? libinput_event_gesture_get_dy(event) : 0.0,
     };

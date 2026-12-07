@@ -2023,6 +2023,17 @@ void owl_window_set_output(owl_window *window, owl_output *output) {
 	window->display->surface_outputs_dirty = true;
 }
 
+void owl_window_scroll(owl_window *window, int x) {
+	if (!window || window->x == x) return;
+	if (!window->output) window->display->surface_outputs_dirty = true;
+	int delta = x - window->x;
+	window->x = x;
+	window->animation.from.x += delta;
+	window->animation.painted.x += delta;
+	if (window->xwayland)
+		owl_xwayland_window_configure(window, x, window->y, window->width, window->height);
+}
+
 void owl_window_move(owl_window *window, int new_x, int new_y) {
 	if (!window) return;
 	if (window->x != new_x || window->y != new_y) {

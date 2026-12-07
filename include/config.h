@@ -48,6 +48,8 @@ typedef enum {
 	ACTION_VIEW_PREV_NONEMPTY,
 	ACTION_OUTPUT_POWER,
 	ACTION_LUA,
+	ACTION_SCROLL_FOCUS_ROW,
+	ACTION_SCROLL_JOIN_OR_SPLIT,
 	ACTION_COUNT,
 } oxwc_action;
 
@@ -143,6 +145,8 @@ typedef struct {
 	bool shadow_configured;
 	float inactive_dim;
 	int animation_duration_ms;
+	enum { OXWC_SCROLL_CENTER_NEVER, OXWC_SCROLL_CENTER_ON_OVERFLOW,
+	       OXWC_SCROLL_CENTER_ALWAYS } scroll_center;
 	float border_focused[4];
 	float border_unfocused[4];
 	float blur_strength;

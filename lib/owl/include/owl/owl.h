@@ -130,6 +130,8 @@ typedef struct owl_gesture {
 	int fingers;
 	double dx;
 	double dy;
+	uint64_t time_ms;
+	bool cancelled;
 } owl_gesture;
 
 typedef struct owl_surface owl_surface;
@@ -318,6 +320,7 @@ struct wl_event_loop *owl_display_get_event_loop(owl_display *display);
 void owl_display_request_frame(owl_display *display);
 
 void owl_window_focus(owl_window *window);
+void owl_window_scroll(owl_window *window, int x);
 void owl_window_move(owl_window *window, int x, int y);
 void owl_window_resize(owl_window *window, int width, int height);
 void owl_window_resize_interactive(owl_window *window, int x, int y, int width, int height);
@@ -415,6 +418,9 @@ void owl_render_rect(
         float b,
         float a
     );
+// Called once before drawing an output. Return true to request another frame.
+typedef bool (*owl_output_frame_callback)(owl_output *output, void *data);
+void owl_set_output_frame_callback(owl_display *display, owl_output_frame_callback callback, void *data);
 void owl_set_render_callback(owl_display *display, owl_render_callback callback, void *data);
 void owl_set_lock_callback(owl_display *display, owl_lock_callback callback, void *data);
 void owl_set_background_blur(owl_display *display, float strength, int passes);

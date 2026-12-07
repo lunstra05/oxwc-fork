@@ -372,6 +372,21 @@ function oxwc.key.chord(mods, key, ...) end
 ---@class oxwc.scroll
 oxwc.scroll = {}
 
+---Focus the window above (-1) or below (1) in the current scrolling column
+---@param direction -1|1
+---@return table
+function oxwc.scroll.focus_row(direction) end
+
+---Join the adjacent column on the left (-1) or right (1), or split the focused window out to that side
+---@param direction -1|1
+---@return table
+function oxwc.scroll.join_or_split(direction) end
+
+---Set when to center the focused column. "on-overflow" centers within the strip limits.
+---Default "never" reveals the nearest edge. "always" can center the first and last columns.
+---@param mode "never"|"on-overflow"|"always"
+function oxwc.scroll.set_center(mode) end
+
 ---Accepted for oxwm compatibility, no effect yet
 ---@param width number
 function oxwc.scroll.set_default_width(width) end

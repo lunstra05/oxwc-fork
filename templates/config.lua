@@ -23,6 +23,7 @@ oxwc.set_floating_position("center")
 
 -- Appearance
 oxwc.animations.set_duration(160) -- Milliseconds. Zero disables animations.
+-- oxwc.scroll.set_center("on-overflow") -- Center when the previous and focused columns cannot fit together.
 oxwc.border.set_width(2)
 oxwc.border.set_radius(8) -- Set to 0 for square corners.
 -- oxwc.shadow.set({ radius = 16, opacity = 0.24 }) -- Floating windows.
@@ -85,6 +86,12 @@ key.bind({ modkey }, "H", oxwc.client.focus_stack(-1), "Focus previous")
 key.bind({ modkey }, "L", oxwc.client.focus_stack(1), "Focus next")
 key.bind({ modkey, "Shift" }, "H", oxwc.client.move_stack(-1), "Move window back")
 key.bind({ modkey, "Shift" }, "L", oxwc.client.move_stack(1), "Move window forward")
+
+-- Scrolling columns
+key.bind({ modkey }, "K", oxwc.scroll.focus_row(-1), "Focus window above")
+key.bind({ modkey }, "J", oxwc.scroll.focus_row(1), "Focus window below")
+key.bind({ modkey, "Shift" }, "BracketLeft", oxwc.scroll.join_or_split(-1), "Join or split column left")
+key.bind({ modkey, "Shift" }, "BracketRight", oxwc.scroll.join_or_split(1), "Join or split column right")
 
 key.bind({ modkey }, "Space", oxwc.client.toggle_floating(), "Toggle floating")
 key.bind({ modkey, "Shift" }, "F", oxwc.client.toggle_fullscreen(), "Toggle fullscreen")

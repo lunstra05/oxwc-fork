@@ -104,3 +104,14 @@ oxwc-msg control set-output-mode eDP-1 1920x1200@60
 The legacy `layout`, `outputs`, `windows`, `keybinds`, `reload`, `subscribe`,
 and `dispatch` commands retain their text replies. Legacy dispatch workspace
 indices remain zero-based.
+
+In the scrolling layout, move focus vertically within the active column
+with `dispatch scroll-focus-row -1` (up) or `1` (down). Use
+`dispatch scroll-join-or-split -1` (left) or `1` (right) to move the
+focused window into an adjacent column or split it out of a stack.
+Joining requires the two windows to have the same tag assignments.
+
+```sh
+oxwc-msg dispatch scroll-focus-row 1
+oxwc-msg dispatch scroll-join-or-split -1
+```

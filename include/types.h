@@ -46,14 +46,13 @@ static const float oxwc_width_presets[OXWC_PRESET_COUNT] = { 1.0f/3.0f, 0.5f, 2.
 
 typedef struct {
 	oxwc_toplevel *toplevel;
-	int scroll_offset;
 } oxwc_focus_entry;
 
 typedef struct {
 	bool active;
 	double from;
 	double to;
-	double velocity;
+	double initial_velocity, velocity;
 	uint64_t start_time_ms;
 } oxwc_scroll_anim;
 
@@ -63,6 +62,8 @@ typedef struct {
 	oxwc_layout layout;
 	float mfact;
 	int nmaster;
+	double scroll_offset;
+	uint64_t scroll_focus_id;
 } oxwc_tag_state;
 
 typedef struct {
@@ -71,13 +72,20 @@ typedef struct {
 	unsigned int prev_tagset;
 	char last_output_event[512];
 	oxwc_tag_state tag_states[OXWC_MAX_TAGS];
-	int scroll_offset;
+	double scroll_offset;
+	rect scroll_area;
+	int scroll_width;
+	double scroll_min, scroll_max;
+	unsigned int scroll_tagset;
+	uint64_t scroll_focus_id;
 	oxwc_toplevel *focused;
 	oxwc_scroll_anim scroll_anim;
 	bool gesture_active;
-	int gesture_start_offset;
+	double gesture_start_offset;
 	oxwc_toplevel *gesture_start_focused;
-	double gesture_cumulative_dx;
+	double gesture_offset;
+	double gesture_dx, gesture_dy;
+	bool gesture_horizontal;
 	oxwc_gesture_event gesture_history[OXWC_GESTURE_HISTORY_SIZE];
 	int gesture_history_len;
 } oxwc_output_state;
@@ -96,6 +104,10 @@ struct oxwc_toplevel {
 	int float_h;
 	oxwc_width width;
 	int preset_index;
+	int scroll_x, scroll_width;
+	int scroll_row, scroll_rows;
+	owl_output *scroll_output;
+	uint64_t scroll_column_id;
 	oxwc_toplevel *next;
 	oxwc_toplevel *prev;
 };
@@ -139,7 +151,9 @@ struct oxwc_server {
 	int output_count;
 	owl_output *active_output;
 
-	struct wl_event_source *anim_timer;
+	owl_output *gesture_output;
+	owl_output *scroll_warp_output;
+	uint64_t scroll_next_column_id;
 
 	owl_workspace *workspaces[OXWC_MAX_TAGS];
 

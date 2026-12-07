@@ -62,6 +62,8 @@ static const struct {
 	{"reload-config",        ACTION_RELOAD_CONFIG},
 	{"focus-next",           ACTION_FOCUS_NEXT},
 	{"focus-prev",           ACTION_FOCUS_PREV},
+	{"scroll-focus-row",     ACTION_SCROLL_FOCUS_ROW},
+	{"scroll-join-or-split", ACTION_SCROLL_JOIN_OR_SPLIT},
 	{"toggle-width",         ACTION_TOGGLE_WIDTH},
 	{"maximize",             ACTION_MAXIMIZE},
 	{"toggle-floating",      ACTION_TOGGLE_FLOATING},
@@ -1018,7 +1020,23 @@ static const luaL_Reg key_funcs[] = {
 	{NULL, NULL},
 };
 
+static int l_scroll_set_center(lua_State *L) {
+	const char *mode = luaL_checkstring(L, 1);
+	oxwc_config *config = cfg(L);
+	if (strcmp(mode, "never") == 0) config->scroll_center = OXWC_SCROLL_CENTER_NEVER;
+	else if (strcmp(mode, "on-overflow") == 0) config->scroll_center = OXWC_SCROLL_CENTER_ON_OVERFLOW;
+	else if (strcmp(mode, "always") == 0) config->scroll_center = OXWC_SCROLL_CENTER_ALWAYS;
+	else return luaL_argerror(L, 1, "expected never, on-overflow, or always");
+	return 0;
+}
+
+static int l_scroll_focus_row(lua_State *L) { return action_int(L, "scroll-focus-row", 1); }
+static int l_scroll_join_or_split(lua_State *L) { return action_int(L, "scroll-join-or-split", 1); }
+
 static const luaL_Reg scroll_funcs[] = {
+	{"set_center", l_scroll_set_center},
+	{"focus_row", l_scroll_focus_row},
+	{"join_or_split", l_scroll_join_or_split},
 	{"set_default_width", l_noop},
 	{"set_width_presets", l_noop},
 	{"set_gesture_enabled", l_noop},
