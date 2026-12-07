@@ -307,17 +307,21 @@ static int count_tiled_on(oxwc_server *server, owl_output *output) {
 	return n;
 }
 
+typedef enum { LAYOUT_IMMEDIATE, LAYOUT_WAIT, LAYOUT_WORKAREA } layout_update;
+
 static void place_for_layout(owl_window *window, int x, int y, int width, int height,
-                             bool wait_for_resize) {
+                             layout_update update) {
 	bool resized = width != window->width || height != window->height;
 	bool moved = x != window->x || y != window->y;
 	owl_window_move(window, x, y);
 	owl_window_resize(window, width, height);
-	if (!wait_for_resize) return;
+	if (update == LAYOUT_IMMEDIATE) return;
 	if (resized) owl_window_wait_for_resize(window);
 	// Sliding a resized buffer inside its new tile exposes a strip of wallpaper
 	// in every moving row. Present those rows together at their final positions.
-	if (window->tiled && resized) {
+	if (window->tiled && update == LAYOUT_WORKAREA && (moved || resized)) {
+		owl_window_animate_workarea(window);
+	} else if (window->tiled && resized) {
 		if (window->animation.active) owl_window_stop_animation(window);
 	} else if (moved || resized) {
 		owl_window_animate_layout(window);
@@ -331,7 +335,7 @@ static void arrange_scroll(
         rect area,
         int n,
         bool adjust_scroll,
-        bool wait_for_resize
+        layout_update update
     ) {
 	int gap_inner, gap_outer;
 	gaps_for(server, n, &gap_inner, &gap_outer);
@@ -392,7 +396,7 @@ static void arrange_scroll(
 
 		int win_width = get_win_width(area.w, gap_inner, t->width);
 		owl_window_set_tiled(t->window, true);
-		place_for_layout(t->window, pos, area.y + gap_outer, win_width, win_height, wait_for_resize);
+		place_for_layout(t->window, pos, area.y + gap_outer, win_width, win_height, update);
 		pos += win_width + gap_inner;
 	}
 }
@@ -406,7 +410,7 @@ static void arrange_tile(
         oxwc_output_state *state,
         rect area,
         int n,
-        bool wait_for_resize
+        layout_update update
     ) {
 	int gap_inner, gap_outer;
 	gaps_for(server, n, &gap_inner, &gap_outer);
@@ -456,13 +460,13 @@ static void arrange_tile(
 		if (win_height < 1) win_height = 1;
 
 		owl_window_set_tiled(t->window, true);
-		place_for_layout(t->window, win_x, win_y, win_width, win_height, wait_for_resize);
+		place_for_layout(t->window, win_x, win_y, win_width, win_height, update);
 		i++;
 	}
 }
 
 static void arrange_output_layout(
-        oxwc_server *server, owl_output *output, bool adjust_scroll, bool wait_for_resize
+        oxwc_server *server, owl_output *output, bool adjust_scroll, layout_update update
     ) {
 	if (!output) return;
 	oxwc_output_state *state = get_output_state(server, output);
@@ -490,7 +494,7 @@ static void arrange_output_layout(
 	if (fullscreen) {
 		owl_window_set_tiled(fullscreen->window, false);
 		place_for_layout(fullscreen->window, output->x, output->y,
-		                 output->width, output->height, wait_for_resize);
+		                 output->width, output->height, update);
 		owl_window_raise(fullscreen->window);
 		return;
 	}
@@ -499,7 +503,7 @@ static void arrange_output_layout(
 		if (t->output == output && is_visible(t) && t->is_floating) {
 			owl_window_set_tiled(t->window, false);
 			if (t->window->width != t->float_w || t->window->height != t->float_h) {
-				place_for_layout(t->window, t->float_x, t->float_y, t->float_w, t->float_h, wait_for_resize);
+				place_for_layout(t->window, t->float_x, t->float_y, t->float_w, t->float_h, update);
 			} else {
 				owl_window_move(t->window, t->float_x, t->float_y);
 			}
@@ -516,14 +520,14 @@ static void arrange_output_layout(
 	if (n == 0) return;
 
 	if (tag_state_on(server, state)->layout == OXWC_LAYOUT_TILING) {
-		arrange_tile(server, output, state, area, n, wait_for_resize);
+		arrange_tile(server, output, state, area, n, update);
 	} else {
-		arrange_scroll(server, output, state, area, n, adjust_scroll, wait_for_resize);
+		arrange_scroll(server, output, state, area, n, adjust_scroll, update);
 	}
 }
 
 void arrange_output(oxwc_server *server, owl_output *output, bool adjust_scroll) {
-	arrange_output_layout(server, output, adjust_scroll, false);
+	arrange_output_layout(server, output, adjust_scroll, LAYOUT_IMMEDIATE);
 }
 
 /**
@@ -565,7 +569,7 @@ static void server_broadcast_outputs(oxwc_server *server) {
 
 static void arrange_layout(oxwc_server *server, bool wait_for_resize) {
 	for (int i = 0; i < server->output_count; i++) {
-		arrange_output_layout(server, server->output_states[i].output, true, wait_for_resize);
+		arrange_output_layout(server, server->output_states[i].output, true, wait_for_resize ? LAYOUT_WAIT : LAYOUT_IMMEDIATE);
 	}
 	server_broadcast_outputs(server);
 }
@@ -1196,7 +1200,7 @@ static void on_window_destroy(owl_display *display, owl_window *window, void *da
 		if (state && affects_layout) anim_stop(state);
 
 		toplevel_destroy(toplevel);
-		arrange_output_layout(server, output, true, affects_layout);
+		arrange_output_layout(server, output, true, affects_layout ? LAYOUT_WAIT : LAYOUT_IMMEDIATE);
 		server_broadcast_outputs(server);
 		update_workspace_clients(server);
 	}
@@ -1371,7 +1375,7 @@ static void apply_layer_rule(owl_display *display, owl_layer_surface *surface, v
 
 static void on_layer_surface_layout_change(owl_display *display, owl_layer_surface *surface, void *data) {
 	oxwc_server *server = data;
-	arrange_output_layout(server, surface->output, true, true);
+	arrange_output_layout(server, surface->output, true, LAYOUT_WORKAREA);
 	server_broadcast_outputs(server);
 }
 
@@ -2204,7 +2208,7 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 		}
 		state->scroll_offset = 0;
 		anim_stop(state);
-		arrange_output_layout(server, state->output, true, true);
+		arrange_output_layout(server, state->output, true, LAYOUT_WAIT);
 		server_broadcast_outputs(server);
 		broadcast_layout(server);
 		break;
@@ -2220,7 +2224,7 @@ const char *server_ipc_control(oxwc_server *server, const char *action, char *co
 			return "could not set output mode";
 		if (output->width != old_width || output->height != old_height) {
 			anim_stop(state);
-			arrange_output_layout(server, output, true, true);
+			arrange_output_layout(server, output, true, LAYOUT_WAIT);
 		}
 		break;
 	}

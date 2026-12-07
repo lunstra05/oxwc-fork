@@ -253,10 +253,11 @@ static void device_set_shape(
 	if (!display) return;
 	if (!owl_pointer_focus_is_client(display, client)) return;
 
+	if (!display->cursor_surface && !display->cursor_hidden && display->cursor_shape == shape) return;
 	display->cursor_shape = shape;
 	display->cursor_surface = NULL;
 	display->cursor_hidden = false;
-	owl_display_request_frame(display);
+	owl_refresh_cursor(display);
 }
 
 static void device_destroy(struct wl_client *client, struct wl_resource *resource) {

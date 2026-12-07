@@ -7,6 +7,7 @@
 #include <xf86drmMode.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <linux/input-event-codes.h>
 
 #define OWL_MAX_OUTPUTS 8
 #define OWL_MAX_WINDOWS 256
@@ -25,6 +26,7 @@ typedef enum owl_buffer_type {
 typedef struct owl_session owl_session;
 
 typedef struct owl_scroll {
+	uint32_t time_ms;
 	uint32_t source;
 	bool has[2];
 	double value[2];
@@ -131,8 +133,10 @@ typedef struct owl_surface {
 	uint32_t texture_id;
 	int32_t texture_width;
 	int32_t texture_height;
+	uint64_t visual_revision;
 	uint32_t shm_texture_format;
 	bool shm_texture_valid;
+	uint8_t *cursor_pixels;
 	bool has_content;
 	owl_output *output;
 	float sent_scale;
@@ -426,6 +430,7 @@ struct owl_display {
 	struct wl_list output_resources;
 	struct wl_list xdg_output_resources;
 	int surface_count;
+	uint64_t surface_revision;
 	struct wl_global *compositor_global;
 	struct wl_global *shm_global;
 	struct wl_global *subcompositor_global;
@@ -468,6 +473,9 @@ struct owl_display {
 	struct wl_list pointers;
 	owl_surface *keyboard_focus;
 	owl_surface *pointer_focus;
+	bool pointer_buttons[KEY_CNT];
+	unsigned int pointer_button_count;
+	double pointer_focus_offset_x, pointer_focus_offset_y;
 	double pointer_x;
 	double pointer_y;
 	int keymap_fd;
@@ -598,8 +606,13 @@ void owl_surface_init(owl_display *display);
 void owl_surface_cleanup(owl_display *display);
 owl_surface *owl_surface_from_resource(struct wl_resource *resource);
 void owl_surface_send_frame_done(owl_display *display, uint32_t time);
+#define OWL_CURSOR_IMAGE_LIMIT 256
+bool owl_render_read_cursor(owl_surface *surface, uint8_t *pixels);
+bool owl_drm_cursor_refresh_active(owl_output *output);
+void owl_refresh_cursor(owl_display *display);
 bool owl_drm_cursor_prepare(owl_output *output, bool capture);
 bool owl_drm_cursor_move(owl_output *output);
+void owl_drm_cursor_page_flip(owl_output *output);
 void owl_drm_cursor_reset(owl_output *output);
 void owl_output_drop_buffers(owl_output *output);
 
@@ -629,7 +642,7 @@ void owl_seat_set_pointer_focus(
     );
 void owl_seat_send_key(owl_display *display, uint32_t key, uint32_t state);
 void owl_seat_send_modifiers(owl_display *display);
-void owl_seat_send_pointer_motion(owl_display *display, double x, double y);
+void owl_seat_send_pointer_motion(owl_display *display, double x, double y, uint32_t time);
 void owl_seat_send_pointer_button(owl_display *display, uint32_t button, uint32_t state);
 void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll);
 

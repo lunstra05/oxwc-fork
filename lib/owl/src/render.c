@@ -622,11 +622,17 @@ void owl_render_output_cleanup(owl_output *output) {
     }
 }
 
+// Texture uploads and imports can use the context already bound to an output.
+static bool ensure_texture_context(owl_display *display) {
+	return (display->egl_context != EGL_NO_CONTEXT && eglGetCurrentContext() == display->egl_context) ||
+	       eglMakeCurrent(display->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, display->egl_context);
+}
+
 bool owl_dmabuf_import(owl_display *display, owl_dmabuf_buffer *buffer) {
 	if (!dmabuf_import_supported || !buffer || buffer->plane_count < 1)
 		return false;
 
-	if (!eglMakeCurrent(display->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, display->egl_context))
+	if (!ensure_texture_context(display))
 		return false;
 
 	bool has_modifier = buffer->modifier != DRM_FORMAT_MOD_INVALID;
@@ -772,6 +778,9 @@ uint32_t owl_render_upload_texture(owl_display *display, owl_surface *surface) {
 	if (!surface || !surface->current.buffer)
 		return 0;
 
+	free(surface->cursor_pixels);
+	surface->cursor_pixels = NULL;
+
 	if (display->headless) {
 		if (surface->current.buffer_type == OWL_BUFFER_SHM) {
 			owl_shm_buffer *headless_buffer = surface->current.buffer;
@@ -799,8 +808,7 @@ uint32_t owl_render_upload_texture(owl_display *display, owl_surface *surface) {
 			if (surface->held_dmabuf) {
 				owl_surface_release_dmabuf(surface);
 			} else if (surface->texture_id &&
-			           eglMakeCurrent(display->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
-			                          display->egl_context)) {
+			           ensure_texture_context(display)) {
 				glDeleteTextures(1, &surface->texture_id);
 			}
 			surface->held_dmabuf = buffer;
@@ -820,7 +828,7 @@ uint32_t owl_render_upload_texture(owl_display *display, owl_surface *surface) {
 	if (!pool || !pool->data)
 		return 0;
 
-	if (!eglMakeCurrent(display->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, display->egl_context))
+	if (!ensure_texture_context(display))
 		return 0;
 
 	owl_surface_release_dmabuf(surface);
@@ -880,10 +888,58 @@ uint32_t owl_render_upload_texture(owl_display *display, owl_surface *surface) {
 
 	glBindTexture(GL_TEXTURE_2D, 0);
 
+	// The hardware plane consumes premultiplied ARGB directly. Keep a copy
+	// before releasing the client buffer so link hovers need no GPU readback.
+	if (surface == display->cursor_surface && surface->shm_texture_valid &&
+	    buffer->format == WL_SHM_FORMAT_ARGB8888 && buffer->width <= OWL_CURSOR_IMAGE_LIMIT &&
+	    buffer->height <= OWL_CURSOR_IMAGE_LIMIT) {
+		size_t row_bytes = (size_t)buffer->width * 4;
+		surface->cursor_pixels = malloc(row_bytes * buffer->height);
+		if (surface->cursor_pixels) {
+			const uint8_t *src = (const uint8_t *)pool->data + buffer->offset;
+			for (int row = 0; row < buffer->height; row++)
+				memcpy(surface->cursor_pixels + row * row_bytes,
+				       src + (size_t)row * buffer->stride, row_bytes);
+		}
+	}
+
 	wl_buffer_send_release(buffer->resource);
 	surface->current.buffer = NULL;
 
 	return surface->shm_texture_valid ? surface->texture_id : 0;
+}
+
+// Read the committed image only when the cursor plane needs a new shape.
+bool owl_render_read_cursor(owl_surface *surface, uint8_t *pixels) {
+	GLint previous;
+	GLuint framebuffer;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
+	glGenFramebuffers(1, &framebuffer);
+	if (!framebuffer) return false;
+	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+	                       surface->texture_id, 0);
+	bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	if (ok) {
+		glReadPixels(0, 0, surface->texture_width, surface->texture_height,
+		             GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		ok = glGetError() == GL_NO_ERROR;
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, previous);
+	glDeleteFramebuffers(1, &framebuffer);
+	if (!ok) return false;
+
+	// Texture row zero is the top row of the uploaded SHM image.
+	bool opaque = surface->shm_texture_format == WL_SHM_FORMAT_XRGB8888 ||
+	              surface->shm_texture_format == WL_SHM_FORMAT_XBGR8888;
+	size_t size = (size_t)surface->texture_width * surface->texture_height * 4;
+	for (size_t i = 0; i < size; i += 4) {
+		uint8_t red = pixels[i];
+		pixels[i] = pixels[i + 2];
+		pixels[i + 2] = red;
+		if (opaque) pixels[i + 3] = 255;
+	}
+	return true;
 }
 
 static bool should_block_out(owl_render_target target, owl_block_out_from block) {
@@ -1188,8 +1244,12 @@ owl_box owl_window_get_visible_box(owl_window *window) {
     return box;
 }
 
+static bool clip_to_assigned_tile(const owl_window *window) {
+    return window->tiled && window->animation.active && !window->animation.workarea;
+}
+
 bool owl_window_contains(owl_window *window, double x, double y) {
-    if (window->tiled && window->animation.active &&
+    if (clip_to_assigned_tile(window) &&
         (x < window->x || y < window->y ||
          x >= window->x + (double)window->width || y >= window->y + (double)window->height))
         return false;
@@ -1203,17 +1263,26 @@ void owl_window_stop_animation(owl_window *window) {
     window->animation.painted_valid = false;
 }
 
-void owl_window_animate_layout(owl_window *window) {
+static void animate_layout(owl_window *window, bool workarea) {
     if (window->display->animation_duration_ms <= 0 || !window->animation.painted_valid ||
         window->animation.opening || window->resizing ||
-        (window->tiled && window->animation.active && window->animation.entering) ||
+        (!workarea && window->tiled && window->animation.active && window->animation.entering) ||
         window->block_out_from != OWL_BLOCK_OUT_NONE) return;
+    window->animation.workarea = workarea;
     window->animation.neighbor_dx = window->animation.neighbor_dy = 0;
     window->animation.entering = false;
     window->animation.from = window->animation.painted;
     window->animation.from_radius = window->animation.painted_radius;
     window->animation.active = true;
     window->animation.started = false;
+}
+
+void owl_window_animate_layout(owl_window *window) {
+    animate_layout(window, false);
+}
+
+void owl_window_animate_workarea(owl_window *window) {
+    animate_layout(window, true);
 }
 
 void owl_window_animate_neighbor(owl_window *window, const owl_window *entry) {
@@ -1231,6 +1300,7 @@ void owl_window_animate_neighbor(owl_window *window, const owl_window *entry) {
     else
         return;
 
+    window->animation.workarea = false;
     window->animation.neighbor_dx = dx;
     window->animation.neighbor_dy = dy;
     window->animation.from = window_target_box(window);
@@ -1334,6 +1404,7 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
         float opacity = 1;
         if (window->animation.opening && !window->fullscreen) {
             window->animation.neighbor_dx = window->animation.neighbor_dy = 0;
+            window->animation.workarea = false;
             window->animation.entering = true;
             if (window->tiled) {
                 window->animation.from = target;
@@ -1357,7 +1428,7 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
             bool neighbor = window->animation.neighbor_dx || window->animation.neighbor_dy;
             if (neighbor) {
                 from = target;
-            } else if (window->tiled) {
+            } else if (window->tiled && !window->animation.workarea) {
                 if (window->animation.entering) {
                     from = target;
                     from.y += fminf(20, target.height * 0.10f);
@@ -1371,7 +1442,7 @@ static bool sample_window_animations(owl_display *display, owl_output *output, u
                 from.height = target.height;
             }
             if (!window->animation.started) {
-                window->animation.duration_ms = (window->animation.entering || neighbor) ? display->animation_duration_ms :
+                window->animation.duration_ms = (window->animation.entering || window->animation.workarea || neighbor) ? display->animation_duration_ms :
                     layout_duration(window->animation.from, target, display->animation_duration_ms);
                 window->animation.start_ms = now;
                 window->animation.started = true;
@@ -1431,7 +1502,7 @@ static bool window_rounded_rect(owl_window *window, owl_box box, struct rounded_
     if (radius <= 0 || !init_rounded_shader()) return false;
     // Snap the footprint once at the destination so rounded edges follow the texture.
     owl_box anchor = box;
-    if (window->tiled && window->animation.active) {
+    if (clip_to_assigned_tile(window)) {
         anchor.x = window->x;
         anchor.y = window->y;
     }
@@ -1469,7 +1540,7 @@ static void render_window_shadow(owl_window *window) {
 void owl_render_window_border(owl_window *window, int width, const float color[4]) {
     window->animation.border_width = width;
     if (width <= 0) return;
-    owl_box box = window->tiled && window->animation.active
+    owl_box box = clip_to_assigned_tile(window)
         ? (owl_box){window->x, window->y, window->width, window->height}
         : window_paint_box(window);
 
@@ -1502,7 +1573,7 @@ static float window_brightness(const owl_window *window) {
 static void render_window_content(owl_display *display, owl_window *window, owl_output *output) {
     int width, height;
     if (!owl_window_get_rendered_size(window, &width, &height)) return;
-    bool clip_tile = output && window->tiled && window->animation.active;
+    bool clip_tile = output && clip_to_assigned_tile(window);
     if (clip_tile) {
         GLint bounds[4];
         owl_box tile = {window->x, window->y, window->width, window->height};
@@ -1524,8 +1595,8 @@ static void render_window_content(owl_display *display, owl_window *window, owl_
     }
     // Keep the entire tiled surface tree on one subpixel trajectory. Snapping
     // each moving edge separately makes slow motion stall and changes widths.
-    float anchor_x = window->tiled && window->animation.active ? window->x : box.x;
-    float anchor_y = window->tiled && window->animation.active ? window->y : box.y;
+    float anchor_x = clip_to_assigned_tile(window) ? window->x : box.x;
+    float anchor_y = clip_to_assigned_tile(window) ? window->y : box.y;
     render_surface_tree(display, window->surface, anchor_x - window->geometry_x * scale_x,
                         anchor_y - window->geometry_y * scale_y, scale_x, scale_y, clip,
                         window_brightness(window), box.x - anchor_x, box.y - anchor_y);
@@ -1682,7 +1753,7 @@ static bool window_blur_bounds(owl_window *window, owl_output *output, GLint bou
     if (!window->blur_background || window->fullscreen || !window_on_output(window, output) ||
         !window_ready_to_render(window)) return false;
     owl_box box = window_paint_box(window);
-    if (window->tiled && window->animation.active) {
+    if (clip_to_assigned_tile(window)) {
         owl_box tile = {window->x, window->y, window->width, window->height};
         float right = fminf(box.x + box.width, tile.x + tile.width);
         float bottom = fminf(box.y + box.height, tile.y + tile.height);
@@ -1938,6 +2009,19 @@ void owl_render_frame(owl_display *display, owl_output *output) {
         return;
     }
 
+    bool has_pending_screencopy = false;
+    for (int i = 0; i < display->screencopy_frame_count; i++) {
+        owl_screencopy_frame *frame = display->screencopy_frames[i];
+        if (frame && frame->state == OWL_SCREENCOPY_FRAME_COPYING && frame->output == output) {
+            has_pending_screencopy = true;
+            break;
+        }
+    }
+
+    bool plane_cursor = owl_drm_cursor_prepare(output, has_pending_screencopy ||
+        (display->cursor_surface &&
+         !wl_list_empty(&display->cursor_surface->current.presentation_feedback)));
+
     glViewport(0, 0, output->pixel_width, output->pixel_height);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -1978,17 +2062,7 @@ void owl_render_frame(owl_display *display, owl_output *output) {
         render_layer_surfaces(display, output, OWL_LAYER_OVERLAY, blur);
     }
 
-    bool has_pending_screencopy = false;
-    for (int i = 0; i < display->screencopy_frame_count; i++) {
-        owl_screencopy_frame *frame = display->screencopy_frames[i];
-        if (frame && frame->state == OWL_SCREENCOPY_FRAME_COPYING && frame->output == output) {
-            has_pending_screencopy = true;
-            break;
-        }
-    }
-
-    bool plane_cursor = owl_drm_cursor_prepare(output, has_pending_screencopy);
-    if (display->cursor_surface && display->cursor_surface->has_content) {
+    if (!plane_cursor && display->cursor_surface && display->cursor_surface->has_content) {
         int cursor_x = (int)display->pointer_x - display->cursor_hotspot_x;
         int cursor_y = (int)display->pointer_y - display->cursor_hotspot_y;
         owl_render_surface(display, display->cursor_surface, cursor_x, cursor_y);

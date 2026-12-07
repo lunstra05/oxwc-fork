@@ -46,9 +46,11 @@ static owl_window *find_window_for_surface(owl_display *display, owl_surface *su
 static owl_output *output_from_wl_output(owl_display *display, struct wl_resource *output_resource);
 
 static void debug(const char *fmt, ...) {
-	if (!debug_log) {
+	static bool initialized;
+	if (!initialized) {
 		const char *path = getenv("OWL_LOG");
-		debug_log = fopen(path ? path : "/tmp/owl.log", "w");
+		if (path && *path) debug_log = fopen(path, "w");
+		initialized = true;
 	}
 	if (debug_log) {
 		va_list args;
@@ -587,8 +589,11 @@ static void surface_destroy_handler(struct wl_resource *resource) {
 		display->cursor_surface = NULL;
 	if (display->keyboard_focus == surface)
 		display->keyboard_focus = NULL;
-	if (display->pointer_focus == surface)
+	if (display->pointer_focus == surface) {
 		display->pointer_focus = NULL;
+		memset(display->pointer_buttons, 0, sizeof(display->pointer_buttons));
+		display->pointer_button_count = 0;
+	}
 
 	if (display->current_drag.origin == surface ||
 	    display->current_drag.icon == surface) {
@@ -616,6 +621,7 @@ static void surface_destroy_handler(struct wl_resource *resource) {
 	region_ops_clear(&surface->input_region);
 	surface_state_cleanup(&surface->pending);
 	surface_state_cleanup(&surface->current);
+	free(surface->cursor_pixels);
 	free(surface);
 }
 
@@ -825,6 +831,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 		window->pending_geometry.set = false;
 	}
 	bool visual_change = surface->pending.buffer_attached || surface->pending.has_damage || geometry_changed;
+	if (visual_change) surface->visual_revision = ++display->surface_revision;
 	bool has_new_callbacks = !wl_list_empty(&surface->pending.frame_callbacks);
 	bool null_buffer = surface->pending.buffer_attached && !surface->pending.buffer;
 	bool subsurface_unmapped = null_buffer && surface->parent && surface->has_content;
@@ -951,7 +958,13 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 	bool visual_update = (visual_change && surface->has_content) || subsurface_unmapped;
 	bool redraw = false;
 	if (visual_update || feedback) {
-		redraw = request_surface_frame_for_update(surface, visual_update);
+		if (surface == display->cursor_surface && !feedback && !has_new_callbacks &&
+		    !null_buffer && upload_ok && display->pointer_output &&
+		    owl_drm_cursor_refresh_active(display->pointer_output)) {
+			redraw = false;
+		} else {
+			redraw = request_surface_frame_for_update(surface, visual_update);
+		}
 		if (!redraw && feedback) owl_presentation_surface_clear(surface);
 		if (visual_update && display->render_stats_timer) {
 			if (redraw) display->render_stats.surface_updates++;
@@ -5578,6 +5591,7 @@ static void page_flip_handler(
 		output->current_bo = output->next_bo;
 		output->next_bo = NULL;
 		owl_presentation_page_flip(output, sequence, tv_sec, tv_usec);
+		owl_drm_cursor_page_flip(output);
 		break;
 	}
 }
@@ -6224,6 +6238,7 @@ void owl_set_lock_callback(owl_display *display, owl_lock_callback callback, voi
 }
 
 static void set_session_locked(owl_display *display, bool locked) {
+	owl_seat_set_pointer_focus(display, NULL, 0, 0);
 	display->locked = locked;
 	owl_display_request_frame(display);
 	if (display->lock_callback) display->lock_callback(display, display->lock_callback_data);

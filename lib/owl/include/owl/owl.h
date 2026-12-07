@@ -239,7 +239,7 @@ typedef struct owl_window {
 		float from_radius, painted_radius, painted_opacity;
 		uint32_t start_ms;
 		int border_width, duration_ms;
-		bool active, opening, entering, started, painted_valid;
+		bool active, opening, entering, workarea, started, painted_valid;
 	} animation;
 	struct wl_list link;
 } owl_window;
@@ -329,6 +329,7 @@ bool owl_window_get_rendered_size(owl_window *window, int *width, int *height);
 owl_box owl_window_get_visible_box(owl_window *window);
 bool owl_window_contains(owl_window *window, double x, double y);
 void owl_window_animate_layout(owl_window *window);
+void owl_window_animate_workarea(owl_window *window);
 void owl_window_animate_neighbor(owl_window *window, const owl_window *entry);
 void owl_window_stop_animation(owl_window *window);
 void owl_window_close(owl_window *window);

@@ -17,7 +17,12 @@
 
 static FILE *input_log = NULL;
 static void input_debug(const char *fmt, ...) {
-    if (!input_log) input_log = fopen("/tmp/owl_input.log", "w");
+    static bool initialized;
+    if (!initialized) {
+        const char *path = getenv("OWL_INPUT_LOG");
+        if (path && *path) input_log = fopen(path, "w");
+        initialized = true;
+    }
     if (input_log) {
         va_list args;
         va_start(args, fmt);
@@ -291,7 +296,7 @@ static bool pointer_target_at(
     return true;
 }
 
-static void update_pointer_focus(owl_display *display) {
+static void update_pointer_focus(owl_display *display, double *x, double *y) {
     owl_surface *surface = NULL;
     double local_x = 0, local_y = 0;
 
@@ -310,12 +315,29 @@ static void update_pointer_focus(owl_display *display) {
                           &surface, &local_x, &local_y);
     }
 
-    if (surface != display->pointer_focus) {
-        owl_seat_set_pointer_focus(display, surface, local_x, local_y);
+    // A press keeps pointer focus on its original surface until the last release.
+    if (display->pointer_button_count && display->pointer_focus && surface != display->pointer_focus) {
+        local_x = display->pointer_x - display->pointer_focus_offset_x;
+        local_y = display->pointer_y - display->pointer_focus_offset_y;
+    } else {
+        display->pointer_focus_offset_x = display->pointer_x - local_x;
+        display->pointer_focus_offset_y = display->pointer_y - local_y;
+        if (surface != display->pointer_focus)
+            owl_seat_set_pointer_focus(display, surface, local_x, local_y);
+    }
+    if (x) *x = local_x;
+    if (y) *y = local_y;
+}
+
+static void move_cursor_on_outputs(owl_display *display, bool crossed) {
+    for (int i = 0; i < display->output_count; i++) {
+        owl_output *out = display->outputs[i];
+        if (!out->powered_off && !owl_drm_cursor_move(out) && (crossed || out == display->pointer_output))
+            owl_output_request_frame(out);
     }
 }
 
-static void pointer_moved(owl_display *display) {
+static void pointer_moved(owl_display *display, uint32_t time, bool defer_cursor) {
     if (display->output_count > 0) {
         int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
         for (int i = 0; i < display->output_count; i++) {
@@ -332,17 +354,14 @@ static void pointer_moved(owl_display *display) {
         if (display->pointer_y >= max_y) display->pointer_y = max_y - 1;
     }
 
-    update_pointer_focus(display);
+    double local_x, local_y;
+    update_pointer_focus(display, &local_x, &local_y);
 
     owl_output *pointer_output = owl_output_at(display, (int)display->pointer_x, (int)display->pointer_y);
     bool crossed = display->pointer_output != pointer_output;
     display->surface_outputs_dirty |= crossed;
     display->pointer_output = pointer_output;
-    for (int i = 0; i < display->output_count; i++) {
-        owl_output *out = display->outputs[i];
-        if (!out->powered_off && !owl_drm_cursor_move(out) && (crossed || out == pointer_output))
-            owl_output_request_frame(out);
-    }
+    if (crossed || !defer_cursor) move_cursor_on_outputs(display, crossed);
 
     struct owl_input input = {
         .keycode = 0,
@@ -358,12 +377,7 @@ static void pointer_moved(owl_display *display) {
     if (display->current_drag.active) {
         owl_drag_update(display, display->pointer_x, display->pointer_y);
     } else {
-        owl_surface *target;
-        double local_x, local_y;
-        if (pointer_target_at(display, display->pointer_x, display->pointer_y,
-                              &target, &local_x, &local_y)) {
-            owl_seat_send_pointer_motion(display, local_x, local_y);
-        }
+        owl_seat_send_pointer_motion(display, local_x, local_y, time);
     }
 }
 
@@ -389,7 +403,7 @@ static void send_pointer_frame(owl_display *display) {
 /**
  * a locked pointer stays where it is, the client only gets the relative deltas
  */
-static void handle_pointer_motion(owl_display *display, struct libinput_event_pointer *event) {
+static bool handle_pointer_motion(owl_display *display, struct libinput_event_pointer *event) {
     double dx = libinput_event_pointer_get_dx(event);
     double dy = libinput_event_pointer_get_dy(event);
 
@@ -399,7 +413,7 @@ static void handle_pointer_motion(owl_display *display, struct libinput_event_po
 
     if (owl_pointer_is_locked(display)) {
         send_pointer_frame(display);
-        return;
+        return false;
     }
 
     double old_x = display->pointer_x;
@@ -407,7 +421,8 @@ static void handle_pointer_motion(owl_display *display, struct libinput_event_po
     display->pointer_x += dx;
     display->pointer_y += dy;
     owl_pointer_confine(display, old_x, old_y);
-    pointer_moved(display);
+    pointer_moved(display, libinput_event_pointer_get_time(event), true);
+    return true;
 }
 
 /**
@@ -417,7 +432,7 @@ void owl_display_warp_pointer(owl_display *display, int x, int y) {
     if (!display) return;
     display->pointer_x = x;
     display->pointer_y = y;
-    pointer_moved(display);
+    pointer_moved(display, get_time_ms(), false);
 }
 
 static void pointer_button(
@@ -447,7 +462,7 @@ static void pointer_button(
         if (!on_popup || !target || wl_resource_get_client(target->resource) != grab_client) {
             owl_popup_dismiss_grab(display);
             display->popup_grab_swallow_release = true;
-            update_pointer_focus(display);
+            update_pointer_focus(display, NULL, NULL);
             return;
         }
     }
@@ -457,17 +472,26 @@ static void pointer_button(
         return;
     }
 
-    if (owl_invoke_input_callback(display, event_type, &input)) {
-        return;
+    bool pressed = state == LIBINPUT_BUTTON_STATE_PRESSED;
+    bool tracked = button < KEY_CNT && display->pointer_buttons[button];
+    bool handled = owl_invoke_input_callback(display, event_type, &input);
+    if ((handled && (pressed || !tracked)) || button >= KEY_CNT || (!pressed && !tracked)) return;
+    if (pressed && !display->pointer_focus) return;
+
+    if (display->pointer_buttons[button] != pressed) {
+        display->pointer_buttons[button] = pressed;
+        if (pressed) display->pointer_button_count++;
+        else display->pointer_button_count--;
     }
 
-    if (display->current_drag.active && state == LIBINPUT_BUTTON_STATE_RELEASED) {
+    if (display->current_drag.active && !pressed) {
         owl_drag_drop(display);
     } else {
-        uint32_t wl_state = state == LIBINPUT_BUTTON_STATE_PRESSED
-            ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
-        owl_seat_send_pointer_button(display, button, wl_state);
+        owl_seat_send_pointer_button(display, button,
+            pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
     }
+    if (!pressed && !display->pointer_button_count)
+        update_pointer_focus(display, NULL, NULL);
 }
 
 static void handle_pointer_button(owl_display *display, struct libinput_event_pointer *event) {
@@ -488,7 +512,7 @@ static void handle_gesture_swipe(
     owl_invoke_gesture_callback(display, type, &gesture);
 }
 
-static void handle_pointer_scroll(
+static bool handle_pointer_scroll(
         owl_display *display,
         struct libinput_event_pointer *event,
         uint32_t source
@@ -497,7 +521,11 @@ static void handle_pointer_scroll(
         LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
         LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL,
     };
-    owl_scroll scroll = { .source = source };
+    if (!display->pointer_focus) return false;
+    owl_scroll scroll = {
+        .time_ms = libinput_event_pointer_get_time(event),
+        .source = source,
+    };
     for (int axis = 0; axis < 2; axis++) {
         if (!libinput_event_pointer_has_axis(event, axes[axis])) continue;
         scroll.has[axis] = true;
@@ -507,6 +535,7 @@ static void handle_pointer_scroll(
         }
     }
     owl_seat_send_pointer_scroll(display, &scroll);
+    return true;
 }
 
 static int handle_inject_command(int fd, uint32_t mask, void *data) {
@@ -523,12 +552,13 @@ static int handle_inject_command(int fd, uint32_t mask, void *data) {
         if (sscanf(line, "motion %d %d", &x, &y) == 2) {
             display->pointer_x = x;
             display->pointer_y = y;
-            pointer_moved(display);
+            pointer_moved(display, get_time_ms(), false);
         } else if (sscanf(line, "button %d %d", &button, &state) == 2) {
             pointer_button(display, button,
                 state ? LIBINPUT_BUTTON_STATE_PRESSED : LIBINPUT_BUTTON_STATE_RELEASED);
         } else if (sscanf(line, "scroll %d", &v120) == 1) {
             owl_scroll scroll = {
+                .time_ms = get_time_ms(),
                 .source = WL_POINTER_AXIS_SOURCE_WHEEL,
                 .has = { true },
                 .value = { v120 / 8.0 },
@@ -557,6 +587,7 @@ static int handle_libinput_event(int fd, uint32_t mask, void *data) {
         }
     }
 
+    bool moved = false, sent_scroll = false;
     struct libinput_event *event;
     while ((event = libinput_get_event(display->libinput)) != NULL) {
         enum libinput_event_type type = libinput_event_get_type(event);
@@ -566,22 +597,22 @@ static int handle_libinput_event(int fd, uint32_t mask, void *data) {
                 handle_keyboard_key(display, libinput_event_get_keyboard_event(event));
                 break;
             case LIBINPUT_EVENT_POINTER_MOTION:
-                handle_pointer_motion(display, libinput_event_get_pointer_event(event));
+                moved |= handle_pointer_motion(display, libinput_event_get_pointer_event(event));
                 break;
             case LIBINPUT_EVENT_POINTER_BUTTON:
                 handle_pointer_button(display, libinput_event_get_pointer_event(event));
                 break;
             case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
-                handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
-                                      WL_POINTER_AXIS_SOURCE_WHEEL);
+                sent_scroll |= handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
+                                                  WL_POINTER_AXIS_SOURCE_WHEEL);
                 break;
             case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
-                handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
-                                      WL_POINTER_AXIS_SOURCE_FINGER);
+                sent_scroll |= handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
+                                                  WL_POINTER_AXIS_SOURCE_FINGER);
                 break;
             case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
-                handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
-                                      WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+                sent_scroll |= handle_pointer_scroll(display, libinput_event_get_pointer_event(event),
+                                                  WL_POINTER_AXIS_SOURCE_CONTINUOUS);
                 break;
             case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
                 handle_gesture_swipe(display, libinput_event_get_gesture_event(event), OWL_GESTURE_SWIPE_BEGIN);
@@ -605,6 +636,9 @@ static int handle_libinput_event(int fd, uint32_t mask, void *data) {
         libinput_event_destroy(event);
     }
 
+    // Send the batch before the main loop starts its next compositor render.
+    if (sent_scroll || moved) wl_display_flush_clients(display->wayland_display);
+    if (moved) move_cursor_on_outputs(display, false);
     return 0;
 }
 
@@ -902,6 +936,14 @@ bool owl_pointer_focus_is_client(owl_display *display, struct wl_client *client)
     return focus && focus->resource && wl_resource_get_client(focus->resource) == client;
 }
 
+void owl_refresh_cursor(owl_display *display) {
+    for (int i = 0; i < display->output_count; i++) {
+        owl_output *output = display->outputs[i];
+        if (!output->powered_off && !owl_drm_cursor_refresh_active(output))
+            owl_output_request_frame(output);
+    }
+}
+
 static void pointer_set_cursor(
         struct wl_client *client,
         struct wl_resource *resource,
@@ -939,12 +981,14 @@ static void pointer_set_cursor(
     input_debug("  cursor surface=%p has_content=%d\n",
                 (void *)cursor_surface, cursor_surface->has_content);
 
+    if (display->cursor_surface == cursor_surface && !display->cursor_hidden &&
+        display->cursor_hotspot_x == hotspot_x && display->cursor_hotspot_y == hotspot_y) return;
     display->surface_outputs_dirty |= display->cursor_surface != cursor_surface;
     display->cursor_surface = cursor_surface;
     display->cursor_hotspot_x = hotspot_x;
     display->cursor_hotspot_y = hotspot_y;
     display->cursor_hidden = false;
-    owl_display_request_frame(display);
+    owl_refresh_cursor(display);
 }
 
 static void pointer_release(struct wl_client *client, struct wl_resource *resource) {
@@ -1159,8 +1203,10 @@ void owl_seat_set_pointer_focus(
 
     uint32_t serial = wl_display_next_serial(display->wayland_display);
 
-    if (display->pointer_focus) {
-        struct wl_client *old_client = wl_resource_get_client(display->pointer_focus->resource);
+    struct wl_client *old_client = display->pointer_focus
+        ? wl_resource_get_client(display->pointer_focus->resource) : NULL;
+    struct wl_client *new_client = surface ? wl_resource_get_client(surface->resource) : NULL;
+    if (old_client) {
         owl_pointer *pointer;
         wl_list_for_each(pointer, &display->pointers, link) {
             if (wl_resource_get_client(pointer->resource) == old_client) {
@@ -1171,14 +1217,19 @@ void owl_seat_set_pointer_focus(
         }
     }
 
+    // Explicit focus changes cancel any implicit button grab.
+    memset(display->pointer_buttons, 0, sizeof(display->pointer_buttons));
+    display->pointer_button_count = 0;
     display->pointer_focus = surface;
-    display->cursor_surface = NULL;
-    display->cursor_hidden = false;
-    display->cursor_shape = 0;
-    owl_display_request_frame(display);
+    if (old_client != new_client) {
+        display->surface_outputs_dirty |= display->cursor_surface != NULL;
+        display->cursor_surface = NULL;
+        display->cursor_hidden = false;
+        display->cursor_shape = 0;
+        owl_refresh_cursor(display);
+    }
 
     if (surface) {
-        struct wl_client *new_client = wl_resource_get_client(surface->resource);
         float unscaled = owl_surface_unscaled_factor(surface);
         x *= unscaled;
         y *= unscaled;
@@ -1235,13 +1286,12 @@ void owl_seat_send_modifiers(owl_display *display) {
     }
 }
 
-void owl_seat_send_pointer_motion(owl_display *display, double x, double y) {
+void owl_seat_send_pointer_motion(owl_display *display, double x, double y, uint32_t time) {
     if (!display->pointer_focus) {
         return;
     }
 
     struct wl_client *client = wl_resource_get_client(display->pointer_focus->resource);
-    uint32_t time = get_time_ms();
     float unscaled = owl_surface_unscaled_factor(display->pointer_focus);
     x *= unscaled;
     y *= unscaled;
@@ -1304,7 +1354,6 @@ void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll
     }
 
     struct wl_client *client = wl_resource_get_client(display->pointer_focus->resource);
-    uint32_t time = get_time_ms();
 
     owl_pointer *pointer;
     wl_list_for_each(pointer, &display->pointers, link) {
@@ -1315,7 +1364,7 @@ void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll
         for (uint32_t axis = 0; axis < 2; axis++) {
             if (!scroll->has[axis]) continue;
             if (value[axis] == 0.0) {
-                if (finger && version >= 5) wl_pointer_send_axis_stop(pointer->resource, time, axis);
+                if (finger && version >= 5) wl_pointer_send_axis_stop(pointer->resource, scroll->time_ms, axis);
                 continue;
             }
             if (version >= 8) {
@@ -1323,7 +1372,7 @@ void owl_seat_send_pointer_scroll(owl_display *display, const owl_scroll *scroll
             } else if (version >= 5) {
                 if (steps[axis]) wl_pointer_send_axis_discrete(pointer->resource, axis, steps[axis]);
             }
-            wl_pointer_send_axis(pointer->resource, time, axis, wl_fixed_from_double(value[axis]));
+            wl_pointer_send_axis(pointer->resource, scroll->time_ms, axis, wl_fixed_from_double(value[axis]));
         }
         if (version >= 5) wl_pointer_send_frame(pointer->resource);
     }
